@@ -1,0 +1,1818 @@
+"""One private, on-demand Kestrel iPhone session."""
+
+import time
+
+PROCESS_T0 = time.monotonic()
+
+import asyncio
+import base64
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import sys
+import threading
+
+from pymobiledevice3.remote.core_device.hid_service import KEYBOARD_ATTACH_SETTLE_SECONDS
+
+from . import actions, feeds, plans, readback, screen as ocr, visual_check, workflow
+from .keyboard_hid import sensitive_field
+from .bridge import (
+    AppServiceService,
+    DeviceInfoService,
+    GuardMiss,
+    StandbyWatch,
+    StillTouch,
+    UniversalHIDServiceService,
+    UserspaceRsdTunnel,
+    bridge,
+    connected_bridge,
+    detect_geometry,
+    enter_all,
+    select_display,
+    usb_devices,
+)
+from .config import BUILD, DEFAULT_MS, needs_review
+from .geometry import DEFAULT_GEOMETRY, ScreenGeometry, resolve_geometry
+from .recovery_lessons import Lessons
+from .screen import Screen, region_p90_diff
+from .state import clear_apps, device_lock, paired_device as _paired_device, paired_geometry, read_apps, state_root, write_apps
+from .still import still_session
+from .targeting import (
+    Match,
+    Miss,
+    find_text_lines,
+    matching_lines,
+    overlapping_lines,
+    parse_region,
+    parse_target,
+    resolve_target,
+    same_content,
+)
+from .video import Frame, Video
+from .wireless import (
+    WirelessUnavailable,
+    paired_wifi,
+    select_transport,
+    usb_video,
+    warm_wifi_tunnel,
+    wifi_video,
+)
+
+TEXT_HOLD_NS = 120_000_000
+DRIFT_LIMIT_S = 0.9
+REACTION_S = 0.6
+MARK_WAIT_S = 1.5
+SWIPE_PATHS = DEFAULT_GEOMETRY.swipe_paths
+_SCROLL_DURATION_S = 0.32
+_SCROLL_STEPS = 12
+_FOCUS_DELAY_S = 0.18
+_REFOCUS_DELAY_S = 0.6
+KEYBOARD_SETTLE_S = 0.4
+INPUT_FLOOR_S = 0.15
+LAUNCH_FLOOR_S = 0.5
+FEED_WAIT_S = 0.6
+SPARE_WAIT_S = 300
+LOCKED = "Unlock the paired phone or close Notification Center before continuing"
+STARTUP: dict = {}
+
+
+class Refused(Exception):
+    pass
+
+
+def paired_device() -> str:
+    try:
+        return _paired_device()
+    except LookupError as exc:
+        raise Refused("Missing paired iPhone identity") from exc
+
+
+def safe_error(exc):
+    if isinstance(exc, RuntimeError) and str(exc) == "USB mirror unavailable":
+        return "usb_stream_lost"
+    if isinstance(exc, RuntimeError) and str(exc) == "Wi-Fi stream unavailable":
+        return "wifi_stream_lost"
+    if isinstance(exc, Refused):
+        return str(exc)
+    if isinstance(exc, RuntimeError) and (
+        str(exc)
+        in {
+            "Display inactive",
+            "Expected portrait orientation (rot0)",
+            "Stale still",
+            "Clipboard write unconfirmed",
+            "Paste target changed",
+            "Session stopped or not owned by this task",
+        }
+        or str(exc).startswith(("Unsupported portrait display geometry", "Display geometry changed"))
+    ):
+        return str(exc)
+    return type(exc).__name__
+
+
+async def first_standby(info):
+    states = info.standby_state_updates()
+    try:
+        return await anext(states)
+    finally:
+        await states.aclose()
+
+
+async def standby_state(rsd, watch=None):
+    state = await watch.state() if isinstance(watch, StandbyWatch) else None
+    if state is None:
+        async with asyncio.timeout(3), DeviceInfoService(rsd) as info:
+            state = await first_standby(info)
+    return state
+
+
+async def unlocked(b, cover_ok=False, *, force_display=True):
+    state = await standby_state(b.info.rsd, getattr(b, "watch", None))
+    if state.get("standByVisible") is not False or (
+        state.get("lockScreenVisible") is not False and not cover_ok
+    ):
+        raise Refused(LOCKED)
+    await b._display(force=force_display)
+    return state.get("lockScreenVisible") is not False
+
+
+async def ready_to_capture(serial) -> ScreenGeometry | None:
+    """Answer a locked or dark phone quickly and return its detected ScreenGeometry."""
+    with device_lock():
+        if serial not in [d.serial for d in await usb_devices()]:
+            return None
+        async with asyncio.timeout(3), UserspaceRsdTunnel(
+            serial=serial, autopair=False, remotepairing_fallback=False
+        ) as rsd, DeviceInfoService(rsd) as info:
+            return await check_screen(info)
+
+
+async def check_screen(info, watch=None) -> ScreenGeometry:
+    if isinstance(watch, StandbyWatch):
+        state = await standby_state(info.rsd, watch)
+    else:
+        state = await first_standby(info)
+    if state.get("lockScreenVisible") is not False or state.get("standByVisible") is not False:
+        raise Refused(LOCKED)
+    display = select_display(await info.get_display_info())
+    if display.get("backlightState") != "activeOn":
+        raise Refused("Wake and unlock the paired phone before continuing")
+    return ScreenGeometry.from_display_info(display)
+
+
+def _since(t0):
+    return round(1000 * (time.monotonic() - t0))
+
+
+@asynccontextmanager
+async def wired_tunnel(serial):
+    async with UserspaceRsdTunnel(
+        serial=serial, autopair=False, remotepairing_fallback=False
+    ) as rsd:
+        if rsd.udid != serial or await select_transport(serial) != "usb":
+            raise Refused("USB device changed during capture startup")
+        yield rsd
+
+
+@asynccontextmanager
+async def open_phone(serial, still, *, on_frame=None):
+    t0 = time.monotonic()
+    route = await select_transport(serial)
+    STARTUP["route_ms"] = _since(t0)
+    if route == "usb" and (still or os.getenv("KESTREL_USB_CAPTURE") == "avfoundation"):
+        STARTUP["engine"] = "still" if still else "avfoundation"
+        t = time.monotonic()
+        detected = await ready_to_capture(serial)
+        STARTUP["check_ms"] = _since(t)
+        t = time.monotonic()
+        async with bridge(
+            attach_keyboard=not still,
+            expected_device=serial,
+            still=still,
+            geometry=detected or paired_geometry(),
+            on_frame=on_frame,
+        ) as b:
+            STARTUP["capture_ms"] = _since(t)
+            STARTUP["open_ms"] = _since(t0)
+            yield route, b
+        return
+    with device_lock():
+        t = time.monotonic()
+        tunnel = wired_tunnel if route == "usb" else paired_wifi
+        STARTUP["engine"] = "still" if still else "mirror"
+        async with tunnel(serial) as rsd, AsyncExitStack() as stack:
+            STARTUP["tunnel_ms"] = _since(t)
+            t = time.monotonic()
+            info, watch = await enter_all(stack, DeviceInfoService(rsd), StandbyWatch(DeviceInfoService(rsd)))
+            async with asyncio.timeout(5):
+                geometry = await check_screen(info, watch)
+            STARTUP["check_ms"] = _since(t)
+            t = time.monotonic()
+            if still:
+                capture_cm = still_session(rsd, geometry=geometry, on_frame=on_frame)
+            elif route == "usb":
+                capture_cm = usb_video(rsd, geometry=geometry, on_frame=on_frame)
+            else:
+                capture_cm = wifi_video(rsd, geometry=geometry, on_frame=on_frame)
+            touch = nullcontext(StillTouch(rsd)) if still else UniversalHIDServiceService(rsd)
+
+            async def input_side():
+                apps, hid = await enter_all(stack, AppServiceService(rsd), touch)
+                keyboard = None if still else await hid.create_keyboard_service()
+                return apps, hid, keyboard, time.monotonic()
+
+            video_side, inputs = await asyncio.gather(
+                enter_all(stack, capture_cm), input_side(), return_exceptions=True
+            )
+            for item in (video_side, inputs):
+                if isinstance(item, BaseException):
+                    raise item
+            (source,), (apps, hid, keyboard, attached) = video_side, inputs
+            async with connected_bridge(
+                rsd,
+                info,
+                source,
+                still=still,
+                attach_keyboard=not still,
+                apps=apps,
+                hid=hid,
+                watch=watch,
+                geometry=geometry,
+            ) as b:
+                if keyboard is not None:
+                    b.keyboard = keyboard
+                    b.keyboard_ready_at = attached + max(0, KEYBOARD_SETTLE_S - KEYBOARD_ATTACH_SETTLE_SECONDS)
+                STARTUP["capture_ms"] = _since(t)
+                STARTUP["open_ms"] = _since(t0)
+                yield route, b
+
+
+def wants_cjk(a):
+    return any(
+        (isinstance(v, str) and ocr.CJK.search(v))
+        or (k == "steps" and isinstance(v, list) and any(isinstance(st, dict) and wants_cjk(st) for st in v))
+        for k, v in a.items()
+    )
+
+
+def target_line(s, args):
+    label = args.get("label")
+    if not label:
+        return None
+    geom = resolve_geometry(s)
+    _, hits = find_text_lines(s, label, parse_region(args.get("region"), geometry=geom))
+    return hits[0] if len(hits) == 1 else None
+
+
+def guard_for(previous, args, geometry: ScreenGeometry | None = None):
+    geom = geometry or resolve_geometry(previous)
+    target = parse_target(args, geometry=geom)
+    if args.get("op") == "type" and not target.label and not target.near:
+        strict_target = parse_target({**args, "strict": True}, geometry=geom)
+        return lambda s: isinstance(resolve_target(strict_target, s, previous), Match)
+
+    if args.get("op") == "swipe" and not target.strict and not target.navigation:
+
+        def swipe_guard(s):
+            if set(workflow.visible_state(s)) - {"pending"}:
+                return False
+            return not target.guard or workflow.has(s, target.guard)
+
+        return swipe_guard
+
+    def guard(s):
+        return isinstance(resolve_target(target, s, previous), Match)
+
+    return guard
+
+
+def check_typing_target(screen, point):
+    if (set(workflow.visible_state(screen)) & {"authentication", "interruption"}
+            or any(sensitive_field(line.text) for line in overlapping_lines(screen, point, pad=8))):
+        raise GuardMiss("handoff_required")
+
+
+def _is_consequential(screen, match):
+    if match.text and needs_review(match.text):
+        return True
+    return any(needs_review(line.text) for line in overlapping_lines(screen, match.point, pad=8))
+
+
+def _match_app(pairs, qf):
+    exact = [pair for pair in pairs if pair[0].casefold() == qf or pair[1].casefold() == qf]
+    if len(exact) == 1:
+        return exact[0][1], None
+    if len(exact) > 1:
+        return None, ("ambiguous_app", exact[:8])
+    sub = [pair for pair in pairs if qf in pair[0].casefold() or qf in pair[1].casefold()]
+    if len(sub) == 1:
+        return sub[0][1], None
+    if len(sub) > 1:
+        return None, ("ambiguous_app", sub[:8])
+    return None, ("app_not_found", [])
+
+
+def item_changed(before, after, match, guard=None):
+    import difflib
+    import numpy as np
+
+    if before is None or after is None or not match.text:
+        return False
+    geom = resolve_geometry(after)
+    dx = dy = 0
+    if guard:
+        old_g, new_g = before.find(guard), after.find(guard)
+        if old_g is None or new_g is None:
+            return False
+        dx, dy = (round(n - o) for n, o in zip(new_g.center, old_g.center))
+    want = (match.point[0] + dx, match.point[1] + dy)
+    if not any(
+        abs(l.center[0] - want[0]) <= 8
+        and abs(l.center[1] - want[1]) <= 8
+        and difflib.SequenceMatcher(None, l.text.casefold(), match.text.casefold()).ratio() >= 0.8
+        for l in after.lines
+    ):
+        return False
+    x0, y0, x1, y1 = match.box
+    cx, half_w = (x0 + x1) / 2, max(28, (x1 - x0) / 2 + 4)
+    box = [
+        int(v)
+        for v in (max(0, cx - half_w), max(0, y0 - 90), min(geom.width, cx + half_w), min(geom.height, y1 + 14))
+    ]
+    try:
+        old = np.asarray(before.image.convert("L"), dtype=np.int16)[box[1] : box[3], box[0] : box[2]]
+        later = np.asarray(after.image.convert("L"), dtype=np.int16)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    if old.size == 0:
+        return False
+    counts = []
+    for sx in (dx - 1, dx, dx + 1):
+        for sy in (dy - 1, dy, dy + 1):
+            if box[0] + sx < 0 or box[1] + sy < 0 or box[2] + sx > later.shape[1] or box[3] + sy > later.shape[0]:
+                continue
+            new = later[box[1] + sy : box[3] + sy, box[0] + sx : box[2] + sx]
+            counts.append(int((np.abs(old - new) > 40).sum()))
+    return bool(counts) and min(counts) >= 48
+
+
+def failure_detail(reason, previous, screen, args):
+    import difflib
+
+    geom = resolve_geometry(screen)
+    if reason == "target_not_found" and args.get("label"):
+        want = args["label"].casefold()
+        scored = sorted(
+            ((difflib.SequenceMatcher(None, want, l.text.casefold()).ratio(), l) for l in screen.lines),
+            key=lambda item: -item[0],
+        )
+        close = [[l.text, round(l.center[0]), round(l.center[1])] for r, l in scored[:4] if r >= 0.6]
+        return {"closest": close} if close else None
+    if reason == "content_changed" and previous is not None:
+        sb = geom.status_bar_height
+        old = {l.text for l in previous.lines if l.center[1] >= sb}
+        new = {l.text for l in screen.lines if l.center[1] >= sb}
+        return {"added": sorted(new - old)[:6], "removed": sorted(old - new)[:6]}
+    if reason in ("field_unverified", "field_moved") and args.get("field_box"):
+        box = args["field_box"]
+        inside = [
+            [l.text, None if l.confidence is None else round(l.confidence, 2)]
+            for l in screen.lines
+            if readback.overlaps(l.box, box)
+        ]
+        return {"field_lines": inside[:6], "want": args.get("text")}
+    if reason == "context_unverified" and args.get("guard"):
+        region = tuple(args.get("context_box", geom.full_region))
+        hits = [l for l in screen.within(region) if l.text.strip() == args["guard"]]
+        header = (0, geom.status_bar_height, geom.width, geom.height // 7)
+        observed = [{"text": l.text[:80], "box": list(map(round, l.box))}
+                    for l in screen.within(header)[:5]]
+        return {"guard_matches": len(hits), "context_box": list(region),
+                "observed_header": observed,
+                "hint": "Compare the visible recipient with the intended name. Include the whole header "
+                        "in context_box. Keep the exact name even if OCR adds an icon. Stop if unclear."}
+    return None
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _swipe_coords(args, geometry: ScreenGeometry = DEFAULT_GEOMETRY):
+    if all(k in args for k in ("x", "y", "to_x", "to_y")):
+        return args["x"], args["y"], args["to_x"], args["to_y"]
+    return geometry.swipe_paths[args["direction"]]
+
+
+def layout_still(a, b, tol=1.0, *, over_video=False):
+    sb = resolve_geometry(a).status_bar_height
+    maps = []
+    for s in (a, b):
+        seen = {}
+        for line in s.lines:
+            if line.center[1] >= sb:
+                seen.setdefault(line.text, []).append(line)
+        maps.append({k: v[0] for k, v in seen.items() if len(v) == 1})
+    old, new = maps
+    shared = old.keys() & new.keys()
+    if not shared:
+        return not old and not new
+    if len(shared) < 0.6 * max(len(old), len(new)):
+        return False
+    moved = sorted(
+        max(abs(old[k].center[0] - new[k].center[0]), abs(old[k].center[1] - new[k].center[1])) for k in shared
+    )
+    if not over_video:
+        return moved[-1] <= tol
+    return moved[len(moved) // 2] <= tol and moved[int(0.8 * (len(moved) - 1))] <= 2.5
+
+
+def same_view(a, b):
+    geom = resolve_geometry(b)
+    return region_p90_diff(a.frame.thumb, b.frame.thumb, geometry=geom) <= 3 and layout_still(a, b)
+
+
+async def await_reaction(video, before, after, limit_s):
+    if getattr(video, "still", False) is True:
+        return after, None
+    if not all(isinstance(s, Screen) and isinstance(s.frame, Frame) for s in (before, after)):
+        return after, None
+    if not same_view(before, after):
+        return after, True
+    deadline = time.monotonic() + limit_s
+    current = after
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            current = await asyncio.to_thread(video.screen, current.arrived_ns, max(0.05, left))
+        except TimeoutError:
+            break
+        if not same_view(before, current):
+            return current, True
+    return current, False
+
+
+async def preview(video, screen, *, typing=False, regions=None, fast=False, launch=False):
+    if getattr(video, "still", False) is True:
+        return screen
+    if launch:
+        quiet_ns = 100_000_000
+        limit_s = 0.85
+    elif fast:
+        quiet_ns = 50_000_000
+        limit_s = 0.16
+    elif typing:
+        quiet_ns = 220_000_000
+        limit_s = 0.55
+    else:
+        quiet_ns = 80_000_000
+        limit_s = 0.50
+    begin = time.monotonic()
+    deadline = begin + limit_s
+    drift_deadline = deadline if fast else begin + max(limit_s, DRIFT_LIMIT_S)
+    drifting = False
+    reference = screen
+    text_settle = not typing and not launch
+    held_since = None
+    geom = resolve_geometry(screen)
+    while time.monotonic() < (drift_deadline if drifting else deadline):
+        try:
+            latest = await asyncio.to_thread(video.screen, screen.arrived_ns)
+        except TimeoutError:
+            return screen
+        if region_p90_diff(reference.frame.thumb, latest.frame.thumb, regions, geometry=geom) > 3:
+            reference = latest
+            drifting = layout_still(screen, latest, 3.0) and not layout_still(screen, latest)
+            if text_settle and latest.lines and layout_still(screen, latest, over_video=True):
+                held_since = screen.arrived_ns if held_since is None else held_since
+                if latest.arrived_ns - held_since >= max(quiet_ns, TEXT_HOLD_NS):
+                    return latest
+            else:
+                held_since = None
+        elif not layout_still(reference, latest):
+            reference = latest
+            held_since = None
+            drifting = True
+        elif latest.arrived_ns - reference.arrived_ns >= quiet_ns:
+            return latest
+        screen = latest
+    return screen
+
+
+class Session:
+    def __init__(self, device, serial=None, *, require_engine_approval: bool = False):
+        self.device = device
+        self.serial = serial
+        self.require_engine_approval = require_engine_approval
+        self._apps_disk = False
+        self._stages = {}
+        self.token = None
+        self.previous = None
+        self.stop_reason = lambda: None
+        self._deadline = None
+        self._in_batch = False
+        self._fast_preview = False
+        self._skip_preview = False
+        self._defer_image = False
+        self._apps_cache = None
+        self.last_launch = None
+        self.search = None
+        self.progress = None
+        self.proof = None
+        self.lessons = Lessons()
+        self.history = []
+        self.device.interactive_mode = True
+        self.session_id = secrets.token_hex(4)
+        self.cover_open = False
+
+    @property
+    def geometry(self) -> ScreenGeometry:
+        return resolve_geometry(self.device)
+
+    def _stage(self, name, t0):
+        self._stages[name] = self._stages.get(name, 0) + 1000 * (time.monotonic() - t0)
+
+    async def _installed_apps(self, fresh=False):
+        if fresh or self._apps_cache is None:
+            cached = None if fresh or not self.serial else read_apps(self.serial)
+            if cached:
+                self._apps_cache, self._apps_disk = cached, True
+                return self._apps_cache
+            async with asyncio.timeout(8):
+                apps = await self.device.apps.list_apps(
+                    include_hidden_apps=False, include_internal_apps=False
+                )
+            self._apps_cache = [
+                (app.get("name") or "", app.get("bundleIdentifier") or "")
+                for app in apps
+                if app.get("bundleIdentifier")
+            ]
+            self._apps_disk = False
+            if self.serial:
+                write_apps(self.serial, self._apps_cache)
+        return self._apps_cache
+
+    async def _resolve_bundle(self, a):
+        if a.get("bundle"):
+            return a["bundle"], None
+        qf = a["app"].strip().casefold()
+        found = _match_app(await self._installed_apps(), qf)
+        if found[1] and self._apps_disk:
+            found = _match_app(await self._installed_apps(fresh=True), qf)
+        return found
+
+    def _remaining(self, default):
+        if self._deadline is None:
+            return default
+        return max(0.15, min(default, self._deadline - time.monotonic()))
+
+    async def snapshot(self, screen, start, timing=None):
+        t = time.monotonic()
+        if not await unlocked(self.device, self.cover_open, force_display=False):
+            self.cover_open = False
+        self._stage("final_check", t)
+        self.previous = screen
+        self.token = secrets.token_hex(8)
+        stages, self._stages = self._stages, {}
+        stages = {k: round(v) for k, v in stages.items()}
+        if isinstance(screen.frame, Frame):
+            stages["frame_age"] = round((time.monotonic_ns() - screen.arrived_ns) / 1e6)
+            stages["ocr"] = round(screen.ocr_ms)
+        mirror = getattr(self.device.video, "mirror", None)
+        if _number(getattr(mirror, "stalls", None)):
+            stages[
+                "usb_stalls" if getattr(self.device.video, "wired", False) is True else "wifi_stalls"
+            ] = mirror.stalls
+        if _number(getattr(self.device, "rechecks", None)):
+            stages["guard_rechecks"] = self.device.rechecks
+        source = getattr(screen.frame, "source_ns", None)
+        if isinstance(source, int):
+            stages["source_age_ms"] = round((time.monotonic_ns() - source) / 1e6)
+            stages["static_repeat"] = source != screen.arrived_ns
+        decoder = getattr(mirror, "_transcoder", None)
+        if isinstance(getattr(decoder, "peak_queue", None), int):
+            stages["decoder_peak"] = decoder.peak_queue
+            stages["decoder_pending"] = decoder._inq.qsize()
+        t = time.monotonic()
+        encoded = {} if self._defer_image else {"jpeg": base64.b64encode(screen.frame.jpeg).decode()}
+        stages["encode_ms"] = round(1000 * (time.monotonic() - t), 2)
+        geom = resolve_geometry(screen, self.geometry)
+        return {
+            "stages": stages,
+            "frame": self.token,
+            "session": self.session_id,
+            "received_ns": screen.arrived_ns,
+            "launch_hint": self.last_launch,
+            "warnings": workflow.visible_state(screen) if screen.lines else ["no_readable_text"],
+            "size": [geom.width, geom.height],
+            "point_scale": geom.point_scale,
+            "ms": round(1000 * (time.monotonic() - start)),
+            "timing": asdict(timing) if timing else None,
+            "low_confidence": {
+                i: round(line.confidence, 2)
+                for i, line in enumerate(screen.lines[:80])
+                if line.confidence is not None and line.confidence < 0.9
+            },
+            "truncated": len(screen.lines) > 80,
+            "lines": [[line.text, *map(round, line.center)] for line in screen.lines][:80],
+            **encoded,
+        }
+
+    async def withheld(self, reason, start, *, candidates=(), args=None):
+        screen = await asyncio.to_thread(self.device.video.screen)
+        previous = self.previous
+        data = await self.snapshot(screen, start)
+        data.update(
+            error=reason,
+            phase="guard",
+            executed=False,
+            recoverable=True,
+            recovery="Input withheld. Inspect this fresh frame and replan.",
+        )
+        if candidates:
+            data["candidates"] = [list(c) for c in candidates]
+        detail = failure_detail(reason, previous, screen, args or {})
+        if detail:
+            data["detail"] = detail
+        return data
+
+    def _make_locator(self, target, previous, *, in_batch=False, scope=None):
+        state = {"match": None, "miss": None, "pending": None, "pending_ns": None}
+
+        def was_stationary(res):
+            if previous is None:
+                return False
+            if abs(res.shifted[0]) > 4 or abs(res.shifted[1]) > 4:
+                return False
+            if res.method in (
+                "visual_static",
+                "ocr_static",
+                "strict_point",
+                "strict_detail",
+                "strict_banner",
+                "anchor_static",
+                "layout_static",
+                "scoped_point",
+                "navigation",
+            ):
+                return True
+            if res.text:
+                _, prev_hits = find_text_lines(previous, res.text, target.region)
+                return any(
+                    abs(line.center[0] - res.point[0]) <= 5 and abs(line.center[1] - res.point[1]) <= 5
+                    for line in prev_hits
+                )
+            return False
+
+        def locate(screen):
+            risks = set(workflow.visible_state(screen))
+            if risks & {"authentication", "interruption"} or (in_batch and risks - {"pending"}):
+                raise GuardMiss("handoff_required")
+            res = (
+                readback.protected_target(previous, screen, scope)
+                if scope
+                else resolve_target(target, screen, previous)
+            )
+            if scope and isinstance(res, Miss):
+                state["miss"] = res
+                raise GuardMiss(res.reason)
+            if isinstance(res, Miss):
+                state["miss"] = res
+                state["pending"] = None
+                return None
+            if target.op == "type":
+                check_typing_target(screen, res.point)
+            if target.op == "type" and res.method == "ocr_substring":
+                state["miss"] = Miss("exact_field_required")
+                return None
+            if not target.strict and _is_consequential(screen, res):
+                state["miss"] = Miss("separate_authorization_required")
+                raise GuardMiss("separate_authorization_required")
+            is_live_frame = isinstance(getattr(screen, "frame", None), Frame)
+            if is_live_frame and not was_stationary(res):
+                prev_pt = state["pending"]
+                if (
+                    prev_pt is None
+                    or abs(res.point[0] - prev_pt[0]) > 3
+                    or abs(res.point[1] - prev_pt[1]) > 3
+                ):
+                    state["pending"] = res.point
+                    state["pending_ns"] = screen.arrived_ns
+                    return None
+                if screen.arrived_ns - state["pending_ns"] < 80_000_000:
+                    return None
+            if target.op == "type":
+                state["before"] = screen
+            state["match"] = res
+            state["screen"] = screen
+            return res.point
+
+        return locate, state
+
+    async def _run_scroll_until(self, a, start, *, fast_preview=False):
+        b = self.device
+        geom = self.geometry
+        until = a["until"]
+        region = parse_region(a.get("region"), geometry=geom)
+        max_swipes = int(a.get("max_swipes", 5))
+        x1, y1, x2, y2 = _swipe_coords(a, geometry=geom)
+        swipe_guard = guard_for(self.previous, a, geometry=geom)
+
+        screen = await asyncio.to_thread(b.video.screen, time.monotonic_ns() - 100_000_000)
+        if not swipe_guard(screen):
+            return await self.withheld("guard_changed", start)
+        _, existing = find_text_lines(screen, until, region)
+        if existing:
+            data = await self.snapshot(screen, start)
+            data.update(
+                executed=False,
+                verified=True,
+                swipes=0,
+                found_at=[round(existing[0].center[0]), round(existing[0].center[1])],
+            )
+            return data
+
+        collected = workflow.read_rows(screen, a) if a.get("collect") else []
+        previews = []
+        swipes = 0
+        timing = None
+        end_of_list = False
+        found = None
+
+        async def stopped(reason):
+            result = await self.withheld(reason, start)
+            result.update(previews=previews, executed=bool(swipes), swipes=swipes, verified=False)
+            if swipes:
+                result["recovery"] = "Partial scroll. Inspect current position before continuing."
+            return result
+
+        for attempt in range(1, max_swipes + 1):
+            reason = self.stop_reason()
+            if reason:
+                return await stopped(reason)
+            before = screen
+            deadline = None
+
+            def ready(s):
+                nonlocal deadline
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + self._remaining(0.30)
+                if self.stop_reason():
+                    return True
+                _, hits = find_text_lines(s, until, region)
+                return bool(hits) or now >= deadline
+
+            try:
+                timing = await b.swipe(
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    guard=swipe_guard,
+                    ready=ready,
+                    duration=a.get("duration_ms", 320) / 1000,
+                    steps=_SCROLL_STEPS,
+                    guard_timeout=self._remaining(0.6),
+                )
+            except GuardMiss:
+                return await stopped(self.stop_reason() or "guard_changed")
+            swipes = attempt
+            screen = await preview(b.video, b.last, fast=True)
+            previews.append(base64.b64encode(screen.frame.jpeg).decode())
+            if a.get("collect"):
+                collected.extend(workflow.read_rows(screen, a))
+            _, hits = find_text_lines(screen, until, region)
+            if hits:
+                found = hits[0]
+                break
+            if (
+                region_p90_diff(before.frame.thumb, screen.frame.thumb, geometry=geom) <= 2
+                and before.lines == screen.lines
+            ):
+                end_of_list = True
+                break
+
+        if found is None and not fast_preview:
+            screen = await preview(b.video, screen, fast=True)
+            _, hits = find_text_lines(screen, until, region)
+            found = hits[0] if hits else None
+        data = await self.snapshot(screen, start, timing)
+        if previews and previews[-1] == data["jpeg"]:
+            previews.pop()
+        data["previews"] = previews
+        if collected:
+            collected.extend(workflow.read_rows(screen, a))
+            data["rows"] = list(dict.fromkeys(collected))[:300]
+        data.update(executed=swipes > 0, verified=found is not None, swipes=swipes)
+        if found is not None:
+            data["found_at"] = [round(found.center[0]), round(found.center[1])]
+        else:
+            if end_of_list:
+                data["no_progress"] = True
+            data.update(
+                error="expectation_missed",
+                phase="result",
+                recoverable=True,
+                recovery="Target not visible after scrolling. Inspect the returned frame.",
+            )
+        return data
+
+    async def _pick(self, a, start):
+        b, x, y = self.device, a["x"], a["y"]
+        geom = self.geometry
+        want = a["value"].strip().casefold()
+        if not workflow.has(self.previous or await asyncio.to_thread(b.video.screen), a["guard"]):
+            return await self.withheld("guard_changed", start)
+        for _ in range(a.get("max_swipes", 8)):
+            s = await asyncio.to_thread(b.video.screen)
+            if not workflow.has(s, a["guard"]):
+                return await self.withheld("guard_changed", start)
+            hits = [
+                l
+                for l in s.lines
+                if abs(l.center[0] - x) <= 60 and (l.text.strip().casefold().split() or [""])[0] == want
+            ]
+            hit = min(hits, key=lambda l: abs(l.center[1] - y), default=None)
+            if hit and abs(hit.center[1] - y) <= 12:
+                data = await self.snapshot(s, start)
+                data.update(executed=True, verified=True, evidence="matched")
+                return data
+            if hit:
+                y1, y2 = hit.center[1], y
+            else:
+                column = [l for l in s.lines if abs(l.center[0] - x) <= 60]
+                current = min(column, key=lambda l: abs(l.center[1] - y), default=None)
+                direction = a.get("direction", "up")
+                head = (current.text.split() or [""])[0] if current else ""
+                if head.isdigit() and want.isdigit():
+                    direction = "up" if int(want) > int(head) else "down"
+                rows = 3 if not (head.isdigit() and want.isdigit()) else min(6, max(1, abs(int(want) - int(head))))
+                step = -35 * rows if direction == "up" else 35 * rows
+                y1, y2 = y, y + step
+            y_min, y_max = geom.status_bar_height + 4, geom.home_indicator_top
+            y1, y2 = (min(y_max, max(y_min, v)) for v in (y1, y2))
+            await b.swipe(x, y1, x, y2, guard=lambda _: True, ready=lambda _: True, duration=0.7, steps=28)
+            await asyncio.sleep(0.5)
+        s = await asyncio.to_thread(b.video.screen)
+        data = await self.snapshot(s, start)
+        data.update(
+            executed=True,
+            verified=False,
+            evidence="missed",
+            error="expectation_missed",
+            recoverable=True,
+            recovery="Inspect the wheel. Values move; do not replay blindly.",
+        )
+        return data
+
+    async def series(self, a):
+        images, rows, records = [], [], []
+        sample = a["op"] == "sample"
+        step = {"op": "observe"} if sample else {k: v for k, v in a.items() if k != "count"}
+        seen = []
+        data = {}
+        for i in range(a.get("count", 3)):
+            if self.stop_reason():
+                if i and "jpeg" in data:
+                    images.append(data.pop("jpeg"))
+                data = await self.withheld(self.stop_reason(), time.monotonic())
+                break
+            if i:
+                if sample:
+                    await asyncio.sleep(a.get("interval_ms", 750) / 1000)
+                else:
+                    step["frame"] = self.token
+                if "jpeg" in data:
+                    images.append(data.pop("jpeg"))
+            try:
+                data = await self.run(step)
+            except Exception as exc:
+                data = {
+                    "error": safe_error(exc),
+                    "phase": self.device.phase,
+                    "uncertain": self.device.phase in ("input", "result"),
+                    "cause": type(exc.__cause__).__name__ if exc.__cause__ else None,
+                    "mirror_error": getattr(self.device.video, "mirror_error", None)
+                    if isinstance(self.device.video, Video) else None,
+                    "verified": False,
+                }
+                break
+            if sample or a.get("collect"):
+                rows.append(workflow.read_rows(self.previous, a)[:80])
+            if not sample and self.previous and self.previous.lines:
+                state = self.previous.text()
+                if state in seen and not data.get("error"):
+                    data.update(error="repeated_screen", recoverable=True, verified=False)
+                seen.append(state)
+            if set(data.get("warnings", [])) - {"pending", "no_readable_text"}:
+                data.setdefault("error", "handoff_required")
+            records.append({k: data.get(k) for k in ("executed", "verified", "error")})
+            if data.get("error"):
+                break
+        data.update(
+            previews=images, samples=rows, attempts=records, executed=any(r["executed"] for r in records)
+        )
+        if sample and a.get("label") and not data.get("error"):
+            data["playback"] = workflow.playback_evidence(rows, a["label"])
+            data["verified"] = data["playback"]["status"] == "timer_advanced"
+            data["evidence"] = data["playback"]["status"]
+        if not sample:
+            data.update(
+                swipes=sum(bool(r["executed"]) for r in records),
+                verified=all(r["verified"] for r in records) and not data.get("error"),
+            )
+        return data
+
+    async def run(self, a):
+        if wants_cjk(a):
+            ocr.use_cjk()
+        b, op = self.device, a["op"]
+        geom = self.geometry
+        in_batch = self._in_batch
+        fast_preview = self._fast_preview
+        skip_preview = self._skip_preview
+        start = time.monotonic()
+        self._stages = {}
+        if isinstance(b.video, Video):
+            b.video.wake()
+        b.phase = "preflight"
+        proof, self.proof = self.proof, None
+        pending, self.search = self.search, None
+        if a.get("_reviewed_frame"):
+            if self.token != a["_reviewed_frame"] or self.previous is None:
+                return await self.withheld("stale_frame", start)
+            from .targeting import same_content
+            current = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+            scoped_review = (op == "tap" and "field_box" in a and a.get("_engine_approved")
+                             and readback.header_scope(self.previous, a))
+            unchanged = (readback.stable_header(self.previous, current, a) if scoped_review
+                         else same_content(self.previous, current))
+            if (not unchanged
+                    or set(workflow.visible_state(current)) & {"authentication", "interruption"}):
+                return await self.withheld("approval_context_changed", start)
+        if op in ("launch", "control"):
+            self.lessons.launch(None)
+        elif op in ("tap", "type", "swipe"):
+            self.lessons.reset()
+        if getattr(b.video, "still", False) is True and (
+            op == "type" or a.get("action") in (*actions.KEYS, "search", "paste", "drag")
+        ):
+            return await self.withheld("requires_video_keyboard_or_drag", start)
+        if self.last_launch and op in ("control", "tap", "swipe", "inspect"):
+            self.last_launch = None
+        if a.get("changed") and self.previous is None:
+            return {"error": "baseline_required", "executed": False, "recoverable": True}
+        if op == "sample" or "count" in a:
+            return await self.series(a)
+        t = time.monotonic()
+        observe_since = None
+        if (
+            op == "observe"
+            and getattr(b.video, "media_active", False) is True
+            and b.keyboard is not None
+            and b.keyboard_ready_at is None
+        ):
+            observe_since = time.monotonic_ns()
+        await unlocked(b, self.cover_open)
+        geom = self.geometry
+        self._stage("state", t)
+        timing = None
+        if (
+            b.keyboard is None
+            and op != "launch"
+            and "frame" not in a
+            and getattr(b.video, "still", False) is not True
+        ):
+            t = time.monotonic()
+            await b.prepare_keyboard()
+            await asyncio.sleep(KEYBOARD_SETTLE_S)
+            self._stage("keyboard", t)
+        ready_at = _number(getattr(b, "keyboard_ready_at", None))
+        if ready_at is not None:
+            b.keyboard_ready_at = None
+            if op != "launch" and ready_at > time.monotonic():
+                t = time.monotonic()
+                await asyncio.sleep(ready_at - time.monotonic())
+                self._stage("keyboard", t)
+        if op == "inspect":
+            label = await b.has_label(a["label"]) if "label" in a else None
+            current = await asyncio.to_thread(b.video.screen)
+            original = b.video.original if getattr(b.video, "still", False) is True else None
+            result = await asyncio.to_thread(workflow.inspect_frame, current, a, self.previous, original)
+            if label is not None:
+                result["accessibility_label"] = "present" if label else "unknown"
+            result.update(await self.snapshot(current, start))
+            result["history"] = list(self.history)
+            return result
+        if op == "read_clipboard":
+            async with actions.PasteboardService(b.info.rsd) as service:
+                text = await service.get_text()
+            return {"clipboard": None if text is None else text[:4000], "truncated": bool(text and len(text) > 4000)}
+        if op == "pick":
+            return await self._pick(a, start)
+        if op == "apps":
+            names = await self._installed_apps()
+            return {
+                "apps": [list(pair) for pair in names if a["query"].casefold() in str(pair).casefold()][:20]
+            }
+
+        bundle = None
+        if op == "launch":
+            bundle, app_err = await self._resolve_bundle(a)
+            if app_err:
+                reason, candidates = app_err
+                data = {
+                    "error": reason,
+                    "phase": "preflight",
+                    "executed": False,
+                    "recoverable": True,
+                    "recovery": "Pass the exact bundle ID or installed app name.",
+                }
+                if candidates:
+                    data["candidates"] = [list(c) for c in candidates]
+                return data
+
+        prev_screen = self.previous
+        scoped = op == "tap" and "field_box" in a
+        if scoped or op == "verify_field":
+            signature = tuple(a.get(k) for k in ("field_box", "context_box", "guard", "text", "x", "y"))
+            if not self.token or self.token != a.get("frame") or in_batch:
+                return await self.withheld("stale_frame", start)
+            if op == "verify_field":
+                current = await asyncio.to_thread(b.video.screen)
+                checked = readback.protected_target(prev_screen, current, a)
+                self.lessons.record(current, a, checked.reason if isinstance(checked, Miss) else None)
+                if isinstance(checked, Miss):
+                    return await self.withheld(checked.reason, start, args=a)
+                data = await self.snapshot(current, start)
+                self.proof = (self.token, signature)
+                return dict(data, executed=False, verified=True, evidence="field_and_control_stable")
+            approved = bool(a.get("_engine_approved")) if self.require_engine_approval else bool(a.get("_engine_approved") or a.get("authorized"))
+            if not a.get("strict") or not approved or proof != (self.token, signature):
+                return await self.withheld("field_verification_required", start)
+        if op in ("tap", "swipe", "type", "control"):
+            if "frame" in a:
+                if not self.token or a["frame"] != self.token:
+                    return await self.withheld("stale_frame", start)
+                self.token = None
+            elif a.get("strict") or (
+                op in ("tap", "type")
+                and not a.get("label")
+                and not a.get("near")
+                and not a.get("focused")
+            ):
+                return await self.withheld("stale_frame", start)
+
+        if op == "control" and a["action"] == "search":
+            if (
+                not pending
+                or a["guard"] != pending
+                or not a.get("expect")
+                or workflow.has(prev_screen, a["expect"])
+            ):
+                return await self.withheld("search_context_required", start)
+        if op == "swipe" and a.get("until"):
+            return await self._run_scroll_until(a, start, fast_preview=fast_preview)
+
+        target = parse_target(a, geometry=geom) if op in ("tap", "swipe", "type") else None
+        # A field placeholder at the supplied point can be focused by live label.
+        # Never turn an arbitrary coordinate or unrelated guard into a tap.
+        if (op == "type" and prev_screen and target.hint and target.guard and not
+                (target.strict or target.label or target.near or a.get("focused"))):
+            field = prev_screen.find(target.guard)
+            x, y = target.hint
+            if (field and field.confidence is not None and field.confidence >= 0.7
+                    and field.box[0] <= x <= field.box[2] and field.box[1] <= y <= field.box[3]
+                    and target.guard.casefold() in {"message", "search", "type a message", "write a message"}):
+                target = parse_target(dict(a, label=target.guard), geometry=geom)
+        raw_type = op == "type" and (
+            a.get("focused") or target.strict or (not target.label and not target.near)
+        )
+        locate_state = None
+        refocused = False
+        if raw_type and a.get("focused") and "y" not in a:
+            return await self.withheld("focus_coordinates_required", start)
+        if raw_type and b.keyboard is None:
+            await b.prepare_keyboard()
+            fresh = await preview(b.video, await asyncio.to_thread(b.video.screen), fast=True)
+            if not guard_for(prev_screen, a, geometry=geom)(fresh):
+                return await self.withheld("keyboard_layout_changed", start)
+
+        pixels = a.get("_pixels")
+        if "source_box" in a:
+            pixels = visual_check.reference(prev_screen, a["source_box"], a["verify_box"])
+        if "verify_box" in a and pixels is None:
+            return await self.withheld("visual_reference_unusable", start)
+        expected = a.get("expect") or (a["text"] if op == "type" else None)
+        checking = bool(
+            expected or any(a.get(k) for k in ("absent", "require", "changed", "stable_ms", "any_of", "verify_box"))
+        )
+        feed_check = None
+        if (
+            op == "swipe"
+            and not checking
+            and a.get("direction") in ("up", "down")
+            and not target.strict
+            and not target.navigation
+            and prev_screen is not None
+            and getattr(prev_screen, "lines", None)
+            and feeds.feed(prev_screen)
+        ):
+            feed_check = feeds.advanced(prev_screen)
+        reacts = not checking and not feed_check and not a.get("mark") and op in ("tap", "swipe", "control")
+        quiet_since = None
+        last_text = None
+        visual = None
+
+        start_ns = int(start * 1e9)
+
+        def confirmed(s):
+            nonlocal quiet_since, last_text, visual
+            visual = None
+            source_ns = getattr(getattr(s, "frame", None), "source_ns", None)
+            if op != "observe" and isinstance(source_ns, int) and source_ns < start_ns:
+                return False
+            if op == "swipe" and a.get("changed") and prev_screen is not None:
+                previous = getattr(prev_screen.frame, "source_ns", None)
+                if isinstance(previous, int):
+                    if getattr(s.frame, "source_ns", previous) <= previous:
+                        return False
+                    # Status bar changes alone cannot prove scrolling.
+                    body = (0, geom.status_bar_height, geom.width, geom.height)
+                    if s.text(body) == prev_screen.text(body) or layout_still(prev_screen, s, 4):
+                        return False
+            if not workflow.satisfied(s, a, prev_screen):
+                quiet_since = None
+                return False
+            if pixels is not None:
+                visual = visual_check.compare(pixels, s, a["verify_box"])
+                if not visual["matched"]:
+                    quiet_since = None
+                    return False
+            if a.get("stable_ms"):
+                now = time.monotonic()
+                key = workflow.stability_key(s, a)
+                if quiet_since is None or not workflow.stable(last_text, key):
+                    last_text = key
+                    quiet_since = now
+                if not last_text or now - quiet_since < a["stable_ms"] / 1000:
+                    return False
+            if op == "type":
+                match = locate_state["match"] if locate_state else None
+                fy = match.point[1] if match else a.get("y")
+                if fy is None:
+                    return False
+                fx = match.point[0] if match else a.get("x")
+                before = locate_state.get("before", prev_screen) if locate_state else prev_screen
+                if not readback.typed_value(before, s, a, (fx, fy)):
+                    return False
+            return checking
+
+        deadline = None
+
+        def ready(s):
+            nonlocal deadline
+            now = time.monotonic()
+            if deadline is None:
+                if op == "observe":
+                    wait = a.get("wait_ms", 5000) / 1000
+                elif op == "launch":
+                    wait = 4.0 if checking else LAUNCH_FLOOR_S
+                elif checking:
+                    wait = 3.0
+                elif feed_check:
+                    wait = FEED_WAIT_S
+                elif a.get("mark"):
+                    wait = MARK_WAIT_S
+                else:
+                    wait = _number(getattr(b.video, "input_floor_s", None)) or INPUT_FLOOR_S
+                if op != "observe":
+                    wait += a.get("stable_ms", 0) / 1000
+                deadline = now + self._remaining(wait)
+            if self.stop_reason():
+                return True
+            source_ns = getattr(getattr(s, "frame", None), "source_ns", None)
+            if op != "observe" and isinstance(source_ns, int) and source_ns < start_ns:
+                return now >= deadline
+            if confirmed(s) or (feed_check and feed_check(s)):
+                return True
+            if a.get("mark") and locate_state and locate_state.get("match"):
+                if item_changed(locate_state.get("screen"), s, locate_state["match"], a.get("guard")):
+                    return True
+            return now >= deadline or (op == "observe" and not checking)
+
+        ready.need = 2 if checking else 1
+
+        try:
+            if op == "control":
+                if a["action"] in actions.KEYS or a["action"] == "paste":
+                    await b.prepare_keyboard()
+                check = guard_for(prev_screen, a, geometry=geom)
+
+                def control_guard(s):
+                    if set(workflow.visible_state(s)) & {"authentication", "interruption"} or not check(s):
+                        return False
+                    if a["action"] != "search":
+                        return True
+                    line = s.find(pending)
+                    search_limit = resolve_geometry(s, geom).search_band_bottom
+                    return bool(
+                        line
+                        and line.center[1] < search_limit
+                        and not s.has(
+                            r"(?i)\b(send|message|password|checkout|sign in|payment|post|offer)\b"
+                        )
+                    )
+
+                async def perform_control():
+                    if a["action"] == "paste":
+                        async with actions.temporary_text(b.info.rsd, a["text"]):
+                            current = await asyncio.to_thread(b.video.screen)
+                            if not control_guard(current):
+                                raise RuntimeError("Paste target changed")
+                            await actions.paste(b)
+                    else:
+                        await actions.perform(b, a)
+
+                if a["action"] == "lock":
+                    async with b._operation(4, control_guard, guard_timeout=1.2):
+                        b.phase = "input"
+                        await actions.perform(b, a)
+                        b.phase = "result"
+                    return {"executed": True, "verified": False, "evidence": "lock_requested"}
+                timing = await b._act(perform_control, ready, control_guard, guard_timeout=1.2)
+                if a["action"] == "notifications":
+                    self.cover_open = True
+            elif op == "launch":
+                self.last_launch = None
+                try:
+                    timing = await b.launch(bundle, ready)
+                except GuardMiss:
+                    raise
+                except Exception:
+                    if self._apps_disk and not a.get("bundle"):
+                        clear_apps()
+                    raise
+                self.last_launch = bundle
+                self.lessons.launch(bundle)
+            elif op == "tap":
+                locate, locate_state = self._make_locator(
+                    target, prev_screen, in_batch=in_batch, scope=a if scoped else None
+                )
+                g_wait = 0.35 if target.strict else 1.5 if (target.label or target.near) else 0.75
+                timing = await b.tap_on(locate, ready=ready, guard_timeout=self._remaining(g_wait))
+            elif op == "swipe":
+                x1, y1, x2, y2 = _swipe_coords(a, geometry=geom)
+                swipe_guard = guard_for(prev_screen, a, geometry=geom)
+                is_scroll = a.get("direction") in ("up", "down")
+                timing = await b.swipe(
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    guard=swipe_guard,
+                    ready=ready,
+                    duration=a.get(
+                        "duration_ms", feeds.SWIPE_MS if feed_check else 320 if is_scroll else 120
+                    )
+                    / 1000,
+                    steps=(
+                        max(6, a["duration_ms"] // 25)
+                        if "duration_ms" in a
+                        else feeds.SWIPE_STEPS if feed_check else (_SCROLL_STEPS if is_scroll else 6)
+                    ),
+                    guard_timeout=self._remaining(0.35 if target.strict else 0.75),
+                )
+            elif op == "type":
+                paste = a.get("clipboard", False)
+                input_method = "paste" if paste else "hid"
+                if raw_type:
+                    field_guard = guard_for(prev_screen, a, geometry=geom)
+
+                    def guard(screen):
+                        check_typing_target(screen, (a["x"], a["y"]))
+                        return field_guard(screen)
+
+                    timing = await b.type_text(
+                        a["text"], paste=paste,
+                        guard=guard,
+                        ready=ready,
+                        guard_timeout=self._remaining(0.35 if target.strict else 1.0),
+                    )
+                else:
+                    locate, locate_state = self._make_locator(target, prev_screen, in_batch=in_batch)
+                    g_wait = 1.5 if (target.label or target.near) else 0.75
+                    timing = await b.focus_and_type(
+                        locate,
+                        a["text"],
+                        ready=ready,
+                        focus_delay=_FOCUS_DELAY_S,
+                        paste=paste,
+                        guard_timeout=self._remaining(g_wait),
+                    )
+                    # The field can still be animating in (e.g. a chat just opened), so the
+                    # tap misses focus and the keys go nowhere. Refocus once, slower, only
+                    # when the field reads exactly as before and the value is nowhere.
+                    match = locate_state["match"]
+                    if (
+                        timing
+                        and match is not None
+                        and not self.stop_reason()
+                        and b.last is not None
+                        and not confirmed(b.last)
+                        and readback.diagnose(prev_screen, b.last, a, match.point)["status"] == "absent"
+                        and a["text"].isascii()
+                        and readback.untouched(prev_screen, b.last, match.point)
+                    ):
+                        deadline = None
+                        locate, locate_state = self._make_locator(target, prev_screen, in_batch=in_batch)
+                        timing = await b.focus_and_type(
+                            locate,
+                            a["text"],
+                            ready=ready,
+                            focus_delay=_REFOCUS_DELAY_S,
+                            guard_timeout=self._remaining(g_wait),
+                        )
+                        refocused = True
+                        if paste:
+                            input_method = "paste_then_hid"
+            elif op == "observe":
+                timeout = self._remaining(a.get("wait_ms", 5000) / 1000 + 0.5)
+                if observe_since and not checking:
+                    await b.wait(ready, timeout, since_ns=observe_since)
+                else:
+                    await b.wait(ready, timeout)
+            else:
+                raise Refused("Unknown operation")
+        except GuardMiss as exc:
+            miss = locate_state["miss"] if locate_state else None
+            reason = (
+                self.stop_reason()
+                or (miss.reason if miss else None)
+                or (
+                    str(exc)
+                    if str(exc) in ("separate_authorization_required", "handoff_required", "frame_too_old")
+                    else None
+                )
+                or "guard_changed"
+            )
+            return await self.withheld(reason, start, candidates=miss.candidates if miss else (), args=a)
+
+        preview_regions = None
+        if expected and op != "launch" and b.last is not None:
+            hits = matching_lines(b.last, expected)
+            if hits:
+                preview_regions = [line.box for line in hits[:4]]
+        reacted = None
+        if timing and reacts:
+            t = time.monotonic()
+            b.last, reacted = await await_reaction(b.video, getattr(b, "guard_screen", None), b.last, REACTION_S)
+            self._stage("reaction", t)
+        t = time.monotonic()
+        screen = (
+            await preview(
+                b.video,
+                b.last,
+                typing=(op == "type" and not fast_preview),
+                regions=preview_regions,
+                fast=fast_preview,
+                launch=(op == "launch" and not (fast_preview and checking and confirmed(b.last))),
+            )
+            if timing and not skip_preview
+            else b.last
+        )
+        self._stage("preview", t)
+        if a.get("mask_top"):
+            screen = workflow.mask_top(screen, a["mask_top"])
+        verified = confirmed(screen)
+        marked = None
+        if a.get("mark") and timing and locate_state and locate_state["match"]:
+            marked = any(
+                item_changed(locate_state.get("screen"), s, locate_state["match"], a.get("guard"))
+                for s in (screen, b.last)
+                if s is not None
+            )
+            verified = marked and (verified or not checking)
+        data = await self.snapshot(screen, start, timing)
+        data.update(executed=bool(timing), verified=verified)
+        if visual is not None:
+            data["visual"] = visual
+        if a.get("any_of"):
+            data["matched_labels"] = workflow.alternatives(screen, a)
+        if op == "type" and timing and not data["warnings"]:
+            self.lessons.suggest(screen, data, a["text"])
+        if feed_check and timing:
+            data["advanced"] = bool(feed_check(screen))
+        if reacted is False:
+            data["no_visible_change"] = True
+        if op == "type" and timing:
+            data["input_method"] = input_method
+        if refocused:
+            data["refocused"] = True
+        if marked is not None:
+            data["marked"] = marked
+        if scoped:
+            data["outcome"] = "check_separately_do_not_replay"
+        if locate_state and locate_state["match"]:
+            m = locate_state["match"]
+            resolved = {"point": list(m.point), "method": m.method}
+            if m.shifted != (0, 0):
+                resolved["shifted"] = list(m.shifted)
+            if m.text:
+                resolved["text"] = m.text
+            data["resolved"] = resolved
+        if op in ("launch", "tap", "swipe", "type", "control"):
+            self.history = (self.history + [{"op": op, "frame": self.token, "verified": verified}])[-12:]
+        data["evidence"] = "matched" if verified else ("missed" if checking else "unchecked")
+        if marked is not None:
+            data["evidence"] = "item_changed" if marked else "item_unchanged"
+        if a.get("collect"):
+            data["rows"] = workflow.read_rows(screen, a)
+        # Generic verified search-field rule (replaces app-specific Carousell rule):
+        # a verified type into a named Search field in the upper search band enables Return.
+        if (
+            verified
+            and op == "type"
+            and readback.search_field(a)
+            and not needs_review(a.get("label", ""))
+            and locate_state
+            and locate_state["match"]
+            and locate_state["match"].method in ("ocr_exact", "ocr_normalized")
+            and locate_state["match"].point[1] < geom.search_band_bottom
+            and screen.find(a["text"])
+            and not any(a.get(k) for k in ("offset_x", "offset_y"))
+            and not screen.has(r"(?i)\b(send|message|password|checkout|sign in|payment|post|offer)\b")
+        ):
+            self.search = a["text"]
+            data["search_ready"] = True
+        if marked is False:
+            data.update(
+                error="selection_unconfirmed",
+                phase="result",
+                recoverable=True,
+                recovery="The tap ran but nothing near the item changed. Inspect before tapping it "
+                "again; a second tap can undo a selection.",
+            )
+        elif checking and not data["verified"]:
+            data.update(
+                error="expectation_missed",
+                phase="result",
+                recoverable=True,
+                recovery="Inspect the returned frame. Do not replay completed input.",
+            )
+            if op == "type" and timing:
+                match = locate_state["match"] if locate_state else None
+                point = match.point if match else (a.get("x"), a.get("y"))
+                before = locate_state.get("before", prev_screen) if locate_state else prev_screen
+                if point[1] is not None:
+                    diagnosis = readback.diagnose(before, screen, a, point)
+                    data["readback"] = diagnosis
+                    data["recovery"] = readback.RECOVERY[diagnosis["status"]]
+        if reason := self.stop_reason():
+            data.update(error=reason, verified=False, recoverable=True, evidence="interrupted")
+        return data
+
+    async def batch(self, request, *, scope=None):
+        """Use a monotonic admission deadline or TaskScope. Never cancel in-flight HID reports."""
+        if wants_cjk(request):
+            ocr.use_cjk()
+        started = time.monotonic()
+        deadline = started + request.get("budget_ms", DEFAULT_MS if "steps" in request else 25000) / 1000
+        marker = Path(request["_marker"]) if request.get("_marker") else None
+
+        def check():
+            if scope is not None:
+                reason = scope.stop_reason()
+                if reason:
+                    return reason
+            if marker and (not marker.exists() or os.getppid() == 1):
+                return "interrupted"
+            if time.monotonic() >= deadline:
+                return "budget_exhausted"
+            return None
+
+        self.stop_reason = self.device.before_input = check
+        self._deadline = deadline
+        try:
+            if request.get("op", "batch") != "batch":
+                return await self.run(request)
+            return await self._plan(request, started)
+        finally:
+            self._deadline = None
+            self.device.before_input = None
+            self.stop_reason = lambda: None
+
+    async def _plan(self, request, started):
+        images, records = [], []
+        values = {}
+        reference = None
+        steps = request["steps"]
+        if "source_box" in request:
+            if not self.token or request.get("frame") != self.token or self.previous is None:
+                return await self.withheld("stale_frame", started)
+            reference = self.previous, request["source_box"]
+            for step in steps:
+                if "verify_box" in step and visual_check.reference(*reference, step["verify_box"]) is None:
+                    return await self.withheld("visual_reference_unusable", started)
+        for index, step in enumerate(steps):
+            if self.progress:
+                self.progress(index, len(steps), step["op"])
+            args = step.copy()
+            if index + 1 < len(steps):
+                following = steps[index + 1]
+                if request.get("anticipate"):
+                    plans.anticipate(args, following)
+                plans.transition(args, following)
+            try:
+                reason = self.stop_reason()
+                if reason:
+                    data = await self.withheld(reason, time.monotonic())
+                    break
+                if "verify_box" in args and reference is not None:
+                    args["_pixels"] = visual_check.reference(*reference, args["verify_box"])
+                if "use" in args:
+                    variable = values.get(args["use"])
+                    if variable is None:
+                        data = await self.withheld("unknown_variable", time.monotonic())
+                        break
+                    args["expect"] = variable["value"]
+                if "when" in args:
+                    await unlocked(self.device, self.cover_open)
+                    fresh = await asyncio.to_thread(self.device.video.screen)
+                    if not workflow.has(fresh, args["when"]):
+                        data = await self.snapshot(fresh, time.monotonic())
+                        data.update(executed=False, verified=False, skipped=True)
+                        records.append({"op": args["op"], "skipped": True, "executed": False})
+                        if index + 1 < len(steps):
+                            images.append(data.pop("jpeg"))
+                        continue
+                    if args["op"] in ("tap", "swipe", "type"):
+                        args.setdefault("guard", args["when"])
+                if index == 0 and "frame" in request and args["op"] in ("tap", "swipe", "type"):
+                    args["frame"] = request["frame"]
+                elif index > 0 and args["op"] in ("tap", "swipe", "type") and self.token:
+                    args["frame"] = self.token
+                if (
+                    args["op"] == "tap"
+                    and "x" in args
+                    and "y" in args
+                    and not args.get("label")
+                    and self.previous
+                ):
+                    if any(
+                        needs_review(line.text)
+                        for line in overlapping_lines(self.previous, (args["x"], args["y"]), pad=8)
+                    ):
+                        data = await self.withheld("separate_authorization_required", time.monotonic())
+                        break
+            except Exception as exc:
+                data = {"error": safe_error(exc), "phase": "preflight", "executed": False}
+                break
+            has_next = index + 1 < len(steps)
+            next_op = steps[index + 1]["op"] if has_next else None
+            next_is_live = next_op in ("tap", "type", "swipe", "launch")
+            self._defer_image = bool(request.get("final_only") and has_next
+                                     and "until" not in args and "count" not in args
+                                     and args["op"] != "sample")
+            self._in_batch = True
+            self._fast_preview = next_is_live and not args.get("mark")
+            chain_scroll = (args["op"] == next_op == "swipe" and args.get("changed")
+                            and args.get("direction") in ("up", "down")
+                            and following.get("direction") == args["direction"]
+                            and not any(k in args for k in ("strict", "stable_ms", "verify_box", "until")))
+            self._skip_preview = (
+                (next_op in ("observe", "launch") or chain_scroll)
+                and not any(k in args for k in ("mark", "remember_box", "save"))
+            )
+            try:
+                data = await self.run(args)
+            except Exception as exc:
+                data = {
+                    "error": safe_error(exc),
+                    "phase": self.device.phase,
+                    "uncertain": self.device.phase in ("input", "result"),
+                }
+            finally:
+                self._defer_image = False
+                self._in_batch = False
+                self._fast_preview = False
+                self._skip_preview = False
+            if "remember_box" in args and data.get("verified") and not data.get("error"):
+                reference = self.previous, args["remember_box"]
+            images.extend(data.pop("previews", []))
+            if "save" in args and not data.get("error"):
+                try:
+                    value = workflow.extract(workflow.read_rows(self.previous, args), args["prefix"])
+                    if "subtract" in args:
+                        value = workflow.difference(value, values[args["subtract"]]["value"])
+                    values[args["save"]] = {"value": value, "step": index + 1, "frame": self.token}
+                except (KeyError, ValueError):
+                    data.update(error="capture_failed", recoverable=True, verified=False)
+            reason = self.stop_reason()
+            if reason and data.get("error") == "expectation_missed":
+                data.update(error=reason, recovery="Inspect the last frame. Do not replay input.")
+            records.append(
+                {
+                    "op": step["op"],
+                    **{
+                        k: data[k]
+                        for k in (
+                            "ms",
+                            "stages",
+                            "timing",
+                            "executed",
+                            "verified",
+                            "uncertain",
+                            "error",
+                            "resolved",
+                            "input_method",
+                            "refocused",
+                            "readback",
+                            "matched_labels",
+                            "visual",
+                            "swipes",
+                            "rows",
+                            "attempts",
+                            "samples",
+                            "evidence",
+                            "no_visible_change",
+                        )
+                        if k in data
+                    },
+                }
+            )
+            if step["op"] == "launch" and data.get("launch_hint"):
+                records[-1]["launch_hint"] = data["launch_hint"]
+            if has_next and set(data.get("warnings", [])) - {"pending", "no_readable_text"}:
+                data.setdefault("error", "handoff_required")
+                records[-1]["error"] = data["error"]
+            if "error" in data or index == len(steps) - 1:
+                break
+            if "jpeg" in data:
+                images.append(data.pop("jpeg"))
+        if data.get("frame") and "jpeg" not in data and data["frame"] == self.token:
+            data["jpeg"] = base64.b64encode(self.previous.frame.jpeg).decode()
+        if len(records) < index + 1:
+            records.append({"op": step["op"], "executed": False, "error": data["error"]})
+        data.update(
+            values=values,
+            steps=records,
+            step_count=len(records),
+            previews=[] if request.get("final_only") and data.get("jpeg") else images,
+            executed_steps=sum(r.get("executed") is True for r in records),
+            completed_steps=sum("error" not in r and r.get("verified") is True for r in records),
+            total_ms=round((time.monotonic() - started) * 1000),
+        )
+        if "error" in data:
+            data["stopped_at"] = index + 1
+        data["checkpoint"] = {
+            "build": BUILD,
+            "attempted": len(records),
+            "observed": [
+                i
+                for i, r in enumerate(records, 1)
+                if r["op"] == "observe" and not r.get("skipped") and "error" not in r
+            ],
+            "skipped": [i for i, r in enumerate(records, 1) if r.get("skipped")],
+            "executed": [i for i, r in enumerate(records, 1) if r.get("executed")],
+            "verified": [i for i, r in enumerate(records, 1) if r.get("verified") and not r.get("error")],
+            "unverified": [
+                i for i, r in enumerate(records, 1) if r.get("executed") and not r.get("verified")
+            ],
+            "uncertain": any(r.get("uncertain") for r in records),
+            "unattempted_after_stop": max(0, len(steps) - len(records)),
+        }
+        return data
+
+
+def receive(timeout=60):
+    if not select.select([sys.stdin], [], [], timeout)[0]:
+        return None
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+
+def compact_lines(result, last, delivered=True):
+    lines = result.get("lines")
+    key = json.dumps(lines) if isinstance(lines, list) and result.get("frame") else None
+    if key is not None and key == last:
+        result.pop("lines")
+        result["lines_unchanged"] = True
+    return key if key is not None and delivered else last
+
+
+async def main():
+    threading.Thread(target=ocr.warm, daemon=True).start()
+    spare = os.getenv("KESTREL_SPARE") == "1"
+    warm = []
+    if spare:
+
+        def hold():
+            with suppress(Refused):
+                warm.append(warm_wifi_tunnel(paired_device()))
+
+        threading.Thread(target=hold, daemon=True).start()
+    try:
+        await serve(spare)
+    finally:
+        for session in filter(None, warm):
+            session.close()
+
+
+async def serve(spare):
+    waited = time.monotonic()
+    request = receive(SPARE_WAIT_S if spare else 60)
+    if not request:
+        return
+    main_t0 = time.monotonic()
+    if request.get("_build") != BUILD:
+        raise Refused("Kestrel version changed. Restart the engine.")
+    still = request.get("capture") == "still"
+    serial = paired_device()
+    async with open_phone(serial, still) as (route, b):
+        session = Session(b, serial, require_engine_approval=True)
+        startup = dict(STARTUP)
+        startup["import_ms"] = round(1000 * (waited - PROCESS_T0))
+        startup["spare_idle_ms"] = round(1000 * (main_t0 - waited)) if spare else None
+        last_lines = None
+
+        def report(index, total, op):
+            if request.get("_progress"):
+                print(json.dumps({"_progress": index, "total": total, "op": op}), flush=True)
+
+        session.progress = report
+        while request:
+            try:
+                if request.get("_build") != BUILD:
+                    raise Refused("Kestrel version changed. Restart the engine.")
+                if request.get("capture") and (request["capture"] == "still") != still:
+                    raise Refused("Close the current capture session before switching modes")
+                if route == "wifi" and not still:
+                    b.video.retryable_read = bool(request.get("_retryable_read"))
+                if request["op"] == "batch" or request.get("_marker"):
+                    result = await session.batch(request)
+                else:
+                    result = await session.run(request)
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "error": safe_error(exc),
+                            "transport": route,
+                            "phase": b.phase,
+                            "uncertain": b.phase in ("input", "result"),
+                        }
+                    ),
+                    flush=True,
+                )
+                return
+            if route == "wifi" and not still:
+                b.video.retryable_read = False
+            result["transport"] = route
+            result["capture"] = "still" if still else "video"
+            if startup is not None:
+                startup.update(vision_warm_ms=ocr.WARM_MS, first_result_ms=_since(main_t0))
+                result["startup"] = {k: v for k, v in startup.items() if v is not None}
+                startup = None
+            cancelled = bool(request.get("_marker")) and not Path(request["_marker"]).exists()
+            last_lines = compact_lines(result, last_lines, delivered=not cancelled)
+            print(json.dumps(result), flush=True)
+            request = await asyncio.to_thread(receive)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as error:
+        from pymobiledevice3.remote.core_device.display_service import is_media_in_use_error
+
+        reason = "media_in_use" if is_media_in_use_error(error) else type(error).__name__
+        if str(error) == "USB stream unavailable":
+            reason = "screen_capture_unavailable"
+        if str(error) == "USB mirror unavailable":
+            reason = "usb_stream_lost"
+        if str(error) == "Wi-Fi stream unavailable":
+            reason = "wifi_stream_lost"
+        if isinstance(error, Refused):
+            reason = str(error)
+        elif isinstance(error, WirelessUnavailable):
+            reason = "wifi_unavailable"
+        elif isinstance(error, BlockingIOError):
+            reason = "device_busy"
+        elif isinstance(error, RuntimeError) and str(error).startswith(
+            (
+                "Connect exactly",
+                "Expected active",
+                "Expected portrait",
+                "Unsupported portrait",
+                "Display geometry",
+                "Unexpected screen",
+                "USB device",
+            )
+        ):
+            reason = str(error)
+        print(json.dumps({"error": reason}), flush=True)

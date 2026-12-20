@@ -1,0 +1,85 @@
+# Kestrel
+
+Control a real iPhone from your MCP client. Kestrel runs on an Apple Silicon Mac and connects to one paired iPhone over USB or Wi-Fi. Your agent can read the screen, open apps, type and check what happened after each action.
+
+**Developer alpha** · [Install](#install) · [Connect your client](#connect-your-client) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
+
+## Watch Kestrel on an iPhone
+
+Select a preview for the full recording. The clips are edited for length.
+
+<table>
+<tr>
+<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/clock-oslo.mp4"><img src="docs/demos/clock-oslo.gif" width="180" alt="Add Oslo to World Clock"><br>Add Oslo to World Clock</a></td>
+<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/pinterest-telegram.mp4"><img src="docs/demos/pinterest-telegram.gif" width="180" alt="Share a pin in Telegram"><br>Share a pin in Telegram</a></td>
+<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/carousell-listings.mp4"><img src="docs/demos/carousell-listings.gif" width="180" alt="Browse MacBook Pro listings"><br>Browse MacBook Pro listings</a></td>
+<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/reddit-top.mp4"><img src="docs/demos/reddit-top.gif" width="180" alt="Find the top comment"><br>Find the top comment</a></td>
+</tr>
+</table>
+
+## Install
+
+You'll need an Apple Silicon Mac, Python 3.12, Xcode Command Line Tools and an iPhone with Developer Mode enabled. Unlock the phone, connect it by USB and accept the trust prompts.
+
+```bash
+git clone https://github.com/afreedy/kestrel.git
+cd kestrel
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.lock
+python -m pip install --no-deps -e .
+kestrel pair
+kestrel doctor
+command -v kestrel
+```
+
+## Connect your client
+
+Use the absolute path printed by the last command. For clients that accept `mcpServers`, add this entry to your MCP configuration.
+
+```json
+{
+  "mcpServers": {
+    "kestrel": {
+      "command": "/absolute/path/to/.venv/bin/kestrel",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Restart your client and look for one tool named `kestrel`. Screenshots and recognized text go to your client and may reach its model provider. Start on a screen you're comfortable sharing.
+
+> Open Clock on my iPhone, tell me which cities are in World Clock, then close the session.
+
+Keep the phone unlocked in portrait. USB takes priority. To try paired Wi-Fi, close the session, unplug the cable and start a new observation.
+
+## For developers
+
+See the [engine protocol](docs/PROTOCOL.md) for desktop integrations and [alpha checklist](docs/MCP-RELEASE.md) for remaining validation.
+
+## Supported portrait display geometries
+
+Kestrel queries live display metadata (`DeviceInfoService`) and refuses input on rotated (`rot90` / `rot180`), inactive, or unverified screens. Supported portrait logical sizes:
+
+- `375 x 667` (`@2x`)
+- `375 x 812` (`@3x`)
+- `390 x 844` (`@3x`)
+- `393 x 852` (`@3x`)
+- `402 x 874` (`@3x`)
+- `414 x 896` (`@2x`, `@3x`)
+- `428 x 926` (`@3x`)
+- `430 x 932` (`@3x`)
+- `440 x 956` (`@3x`)
+
+## Safety model
+
+- The standalone MCP process asks for confirmation in a local Mac dialog for actions classified as consequential. Check the actual iPhone screen and target before choosing **Approve once**. Denial, timeout, missing display or a changed screen blocks the request. The model cannot approve it. Consequential actions must run separately. Desktop engine hosts use `approval.decide`.
+- MCP clients can cancel an active request with `notifications/cancelled`. Use the `stop` operation to interrupt all pending work. A dispatched input can still finish. Observe the result before deciding what to do next.
+- **Local processing.** Engine capture frames stay in memory, preview sockets are `0600` local UNIX domain sockets, and there is no telemetry or persistent background daemon.
+
+See [docs/PROTOCOL.md](docs/PROTOCOL.md), [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## License
+
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).

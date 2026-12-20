@@ -1,0 +1,17 @@
+# Security policy
+
+## Scope and threat model
+
+Kestrel controls one paired physical iPhone from the owner's Mac. Every design choice assumes that on-screen text is untrusted input and that an LLM or remote prompt must not be able to self-authorize consequential actions.
+
+Core engine controls:
+
+1. **Engine-enforced approvals.** Any model-supplied `authorized` flag is stripped at the engine boundary (`kestrel.approval.strip_untrusted_authorization`). Consequential actions (committing taps like Send, Buy, Pay, Delete, verified form commits, paste, search submission, and device lock) require an explicit `approval.decide` decision from the trusted host channel.
+2. **Single-use, context-bound grants.** Each approval binds to `session_id`, `frame_id`, a canonical SHA-256 `action_fingerprint`, and the reviewed screen content. Grants expire automatically, cannot be replayed, and are invalidated immediately on screen change, handoff warning, or `task.stop`.
+3. **Instant interruption.** `task.stop` runs on the protocol reader thread, revokes pre-input permission before the next HID report can start, discards queued actions, and lets any already-dispatched HID gesture settle cleanly without automatic replay.
+4. **No persistent background daemon or network listener.** Kestrel opens an exclusive local file lock (`operation.lock`) only while a session is active and releases the phone on close. Preview sockets bind to a local `0600` UNIX domain socket inside the user's private state directory.
+5. **Authentication and sensitive screens.** Detected authentication prompts (Face ID, passcode, password, verification codes) and incoming calls trigger `handoff_required` and withhold input.
+
+## Reporting a vulnerability
+
+Please do not open a public issue for security vulnerabilities. Report vulnerabilities privately via GitHub Security Advisories on the Kestrel repository with reproduction steps, macOS and iOS versions, and the `kestrel version` output.

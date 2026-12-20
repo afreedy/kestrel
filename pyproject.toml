@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kestrel"
+version = "0.1.0a1"
+description = "Standalone macOS engine for controlling a paired iPhone over USB and Wi-Fi."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "GPL-3.0-or-later" }
+keywords = ["ios", "iphone", "macos", "automation", "coredevice", "vision-ocr"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: MacOS X",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "pymobiledevice3==11.77.5",
+    "pillow==13.0.0",
+    "numpy==2.5.5",
+    "pyobjc-framework-Vision==13.1",
+]
+
+[project.scripts]
+kestrel = "kestrel.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+kestrel = ["native/PhoneStream.swift", "native/phone-stream"]

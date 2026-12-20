@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+*.sqlite3
+*.sock
+.DS_Store
+src/kestrel/native/phone-stream

@@ -1,0 +1,209 @@
+"""Unified Kestrel command-line interface."""
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+import sys
+import time
+
+from .config import BUILD, PROTOCOL_VERSION, VERSION
+from .mcp_server import main as mcp_main
+from .protocol import EngineServer
+from .stream import PreviewConfig, PreviewStream
+from .worker import AsyncSessionHost
+
+
+def _print_json(data: dict) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _cmd_pair(args: argparse.Namespace) -> int:
+    from .pairing import list_usb_devices, pair_device, unpair_device
+    if args.unpair:
+        res = unpair_device()
+        if args.json:
+            _print_json(res)
+        elif res["removed"]:
+            print("Unpaired Kestrel device and cleared cached app list.")
+        else:
+            print("No paired Kestrel device was configured.")
+        return 0
+
+    if args.list:
+        devices = asyncio.run(list_usb_devices())
+        if args.json:
+            _print_json({"devices": devices})
+        elif not devices:
+            print("No USB iOS devices found.")
+        else:
+            for idx, dev in enumerate(devices, 1):
+                print(f"{idx}. {dev['udid']} ({dev['connection_type']})")
+        return 0
+
+    outcome = asyncio.run(pair_device(udid=args.udid, verify_display=not args.skip_display))
+    if args.json:
+        _print_json(outcome.to_dict())
+    elif outcome.ok:
+        label = outcome.name or "iPhone"
+        disp = (
+            f"{outcome.display['width']}x{outcome.display['height']} @{outcome.display['point_scale']}x"
+            if outcome.display
+            else "display not verified"
+        )
+        print(f"Paired {label} (iOS {outcome.ios_version or 'unknown'}, {disp}).")
+        print(f"Saved state to {outcome.state_path}")
+        if outcome.remediation:
+            print(f"Note: {outcome.remediation}")
+    else:
+        print(f"Pairing failed ({outcome.error}).", file=sys.stderr)
+        if outcome.remediation:
+            print(outcome.remediation, file=sys.stderr)
+    return 0 if outcome.ok else 1
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from .doctor import run_doctor
+    report = asyncio.run(run_doctor(offline=args.offline, transport=args.transport))
+    if args.json:
+        _print_json(report)
+    else:
+        print(f"Kestrel {report['version']} ({report['build']})")
+        for chk in report["checks"]:
+            tag = {"pass": "PASS", "warn": "WARN", "fail": "FAIL", "skip": "SKIP"}[chk["status"]]
+            print(f"[{tag}] {chk['name']}: {chk['summary']}")
+            if chk.get("remediation"):
+                print(f"       -> {chk['remediation']}")
+        s = report["summary"]
+        print(f"Summary: {s['passed']} passed, {s['warned']} warned, {s['failed']} failed, {s['skipped']} skipped")
+    return 0 if report["ok"] else 1
+
+
+def _cmd_engine(_args: argparse.Namespace) -> int:
+    from .doctor import run_doctor
+    host = AsyncSessionHost()
+    server = EngineServer(
+        executor=host.execute_action,
+        open_session=host.open_session,
+        close_session=host.close_session,
+        run_doctor=lambda cmd: asyncio.run(
+            run_doctor(offline=bool(cmd.get("offline")), transport=cmd.get("transport", "auto"))
+        ),
+        get_screen=host.current_screen,
+    )
+    try:
+        server.serve(sys.stdin)
+    finally:
+        host.shutdown()
+    return 0
+
+
+def _cmd_mcp(_args: argparse.Namespace) -> int:
+    mcp_main()
+    return 0
+
+
+def _cmd_stream(args: argparse.Namespace) -> int:
+    from .session import open_phone, paired_device
+    async def _run():
+        serial = paired_device()
+        cfg = PreviewConfig(
+            enabled=True,
+            max_fps=args.fps,
+            quality=args.quality,
+            transport="socket" if args.socket else "ndjson",
+            socket_path=Path(args.socket).expanduser() if args.socket else None,
+        )
+        stream = PreviewStream(
+            session_id="cli",
+            config=cfg,
+            on_event=(lambda ev: print(json.dumps(ev, separators=(",", ":")), flush=True)) if not args.socket else None,
+        )
+        stream.start()
+        try:
+            async with open_phone(serial, still=False, on_frame=stream.offer) as (route, b):
+                if args.socket:
+                    print(
+                        json.dumps(
+                            {
+                                "ready": True,
+                                "transport": route,
+                                "geometry": b.geometry.to_dict(),
+                                "socket_path": str(stream.socket_path),
+                            }
+                        ),
+                        flush=True,
+                    )
+                deadline = time.monotonic() + args.duration if args.duration else None
+                while deadline is None or time.monotonic() < deadline:
+                    await asyncio.sleep(0.2)
+        finally:
+            stream.stop()
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="kestrel", description="Kestrel standalone iPhone control engine.")
+    parser.add_argument("--version", action="store_true", help="Show Kestrel version and build ID.")
+    sub = parser.add_subparsers(dest="command")
+
+    p_pair = sub.add_parser("pair", help="Pair and pin a USB iPhone for Kestrel.")
+    p_pair.add_argument("--list", action="store_true", help="List connected USB iOS devices.")
+    p_pair.add_argument("--udid", help="Select a specific USB UDID when multiple devices are connected.")
+    p_pair.add_argument("--unpair", action="store_true", help="Clear the paired device record.")
+    p_pair.add_argument("--skip-display", action="store_true", help="Skip live CoreDevice display check during pairing.")
+    p_pair.add_argument("--json", action="store_true", help="Output JSON.")
+    p_pair.set_defaults(func=_cmd_pair)
+
+    p_doc = sub.add_parser("doctor", help="Check runtime, capture, permissions, and device readiness.")
+    p_doc.add_argument("--offline", action="store_true", help="Run host checks only without touching USB or Wi-Fi.")
+    p_doc.add_argument("--transport", choices=("auto", "usb", "wifi"), default="auto", help="Transport checks to run.")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON.")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_eng = sub.add_parser("engine", help="Run the versioned NDJSON sidecar protocol over stdio.")
+    p_eng.set_defaults(func=_cmd_engine)
+
+    p_mcp = sub.add_parser("mcp", help="Run the optional standalone MCP stdio server.")
+    p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_stream = sub.add_parser("stream", help="Expose the live capture preview stream over a UNIX socket or NDJSON.")
+    p_stream.add_argument("--socket", help="UNIX domain socket path for binary preview frames.")
+    p_stream.add_argument("--fps", type=float, default=15.0, help="Maximum preview frame rate (1-30).")
+    p_stream.add_argument("--quality", type=int, default=75, help="JPEG quality (30-95).")
+    p_stream.add_argument("--duration", type=float, default=None, help="Optional seconds to stream before exiting.")
+    p_stream.set_defaults(func=_cmd_stream)
+
+    p_ver = sub.add_parser("version", help="Print version, protocol version, and build fingerprint.")
+    p_ver.add_argument("--json", action="store_true", help="Output JSON.")
+    p_ver.set_defaults(
+        func=lambda a: (
+            _print_json({"version": VERSION, "protocol_version": PROTOCOL_VERSION, "build": BUILD})
+            if a.json
+            else print(f"kestrel {VERSION} (protocol {PROTOCOL_VERSION}, build {BUILD})")
+        )
+        or 0
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        print(f"kestrel {VERSION} ({BUILD})")
+        return 0
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 0
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

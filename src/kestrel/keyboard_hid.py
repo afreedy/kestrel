@@ -1,0 +1,51 @@
+"""Printable US keyboard input. Never synthesize Enter, shortcuts or submission."""
+
+import asyncio
+import re
+import string
+
+
+def sensitive_field(label):
+    return bool(re.search(
+        r"(?i)\b(?:password|passcode|otp|pin|cvv|cvc|one[ -]?time code|verification code|"
+        r"security code|credit card|card number|recovery phrase|private key|api key)\b",
+        label or "",
+    ))
+
+
+def prefer_paste(text):
+    return not (text.isascii() and text.isdigit() and len(text) <= 6)
+
+
+# USB HID keyboard usages for US ANSI keys.
+_LOWER = string.ascii_lowercase + "1234567890" + " -=[]\\;'`,./"
+_UPPER = string.ascii_uppercase + "!@#$%^&*()" + ' _+{}|:"~<>?'
+_CODES = (*range(4, 40), 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56)
+_KEYS = {c: (code,) for c, code in zip(_LOWER, _CODES, strict=True)}
+_KEYS.update(
+    {c: (225, code) for c, code in zip(_UPPER, _CODES, strict=True) if c != " "}
+)
+
+
+def encode_text(text):
+    if (
+        not isinstance(text, str)
+        or not 0 < len(text) <= 256
+        or any(ch not in _KEYS for ch in text)
+    ):
+        raise ValueError("Expected 1 to 256 printable US keyboard characters")
+    return tuple(_KEYS[ch] for ch in text)
+
+
+async def type_reports(hid, service, keys, *, interval=0):
+    for index, key in enumerate(keys):
+        if index and interval:
+            await asyncio.sleep(interval)
+        try:
+            if len(key) == 2:
+                await hid.send_keyboard(service, key[:1])
+            await hid.send_keyboard(service, key)
+            if len(key) == 2:
+                await hid.send_keyboard(service, key[:1])
+        finally:
+            await hid.send_keyboard(service, ())
