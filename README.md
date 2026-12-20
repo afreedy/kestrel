@@ -6,14 +6,16 @@ Control a real iPhone from your MCP client. Kestrel runs on an Apple Silicon Mac
 
 ## Watch Kestrel on an iPhone
 
-Select a preview for the full recording. The clips are edited for length.
+Select a title to download the full MP4. The clips are edited for length.
 
 <table>
 <tr>
-<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/clock-oslo.mp4"><img src="docs/demos/clock-oslo.gif" width="180" alt="Add Oslo to World Clock"><br>Add Oslo to World Clock</a></td>
-<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/pinterest-telegram.mp4"><img src="docs/demos/pinterest-telegram.gif" width="180" alt="Share a pin in Telegram"><br>Share a pin in Telegram</a></td>
-<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/carousell-listings.mp4"><img src="docs/demos/carousell-listings.gif" width="180" alt="Browse MacBook Pro listings"><br>Browse MacBook Pro listings</a></td>
-<td width="25%" align="center"><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/reddit-top.mp4"><img src="docs/demos/reddit-top.gif" width="180" alt="Find the top comment"><br>Find the top comment</a></td>
+<td width="50%" align="center"><img src="docs/demos/clock-oslo.gif" width="116" alt="Add Oslo to World Clock"><br><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/clock-oslo.mp4">Add Oslo to World Clock</a></td>
+<td width="50%" align="center"><img src="docs/demos/pinterest-telegram.gif" width="116" alt="Share a pin in Telegram"><br><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/pinterest-telegram.mp4">Share a pin in Telegram</a></td>
+</tr>
+<tr>
+<td width="50%" align="center"><img src="docs/demos/carousell-listings.gif" width="116" alt="Browse MacBook Pro listings"><br><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/carousell-listings.mp4">Browse MacBook Pro listings</a></td>
+<td width="50%" align="center"><img src="docs/demos/reddit-top.gif" width="116" alt="Find the top comment"><br><a href="https://raw.githubusercontent.com/afreedy/kestrel/main/docs/demos/reddit-top.mp4">Find the top comment</a></td>
 </tr>
 </table>
 
