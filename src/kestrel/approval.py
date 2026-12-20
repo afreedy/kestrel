@@ -143,12 +143,16 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
                 )
         return ApprovalRequirement(False)
 
+    if op == "read_clipboard":
+        return ApprovalRequirement(required=True, reason="read_clipboard",
+                                   summary="Return copied text to the MCP client, which may send it to its provider.")
+
     if op == "verified_tap" or (op == "tap" and "field_box" in action):
         return ApprovalRequirement(
             required=True,
             reason="verified_field_commit",
             summary=f"Tap committing control at ({action.get('x')}, {action.get('y')}) under '{action.get('guard', '')}'",
-            target=f"{action.get('guard', '')} @ ({action.get('x')}, {action.get('y')})",
+            target=f"{action.get('guard') or action.get('label') or 'Screen'} @ ({action.get('x')}, {action.get('y')})",
             content=action.get("text"),
         )
 
@@ -159,7 +163,7 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
                 required=True,
                 reason="consequential_control",
                 summary=f"Tap '{label}'",
-                target=label,
+                target=action.get("guard") or label,
             )
         if screen is not None and "x" in action and "y" in action:
             overlaps = overlapping_lines(screen, (action["x"], action["y"]), pad=8)
@@ -176,7 +180,7 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
                 required=True,
                 reason="strict_tap_review",
                 summary=f"Strict tap at ({action.get('x')}, {action.get('y')}) guarded by '{action.get('guard', '')}'",
-                target=f"{action.get('guard', '')} @ ({action.get('x')}, {action.get('y')})",
+                target=f"{action.get('guard') or action.get('label') or 'Screen'} @ ({action.get('x')}, {action.get('y')})",
             )
 
     if op == "control" and action.get("action") in CONSEQUENTIAL_CONTROLS:

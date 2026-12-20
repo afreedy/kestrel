@@ -26,18 +26,21 @@ You'll need an Apple Silicon Mac, Python 3.12, Xcode Command Line Tools and an i
 ```bash
 git clone https://github.com/afreedy/kestrel.git
 cd kestrel
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.lock
-python -m pip install --no-deps -e .
-kestrel pair
-kestrel doctor
-command -v kestrel
+./install.sh
 ```
+
+The installer creates a project-local Python environment and starts `kestrel setup`. Keep the checkout in place. Setup checks the Mac, pairs one phone over USB and asks before capturing a single screen locally. It discards the image and closes the session. If you've already paired a phone, setup reuses it.
 
 ## Connect your client
 
-Use the absolute path printed by the last command. For clients that accept `mcpServers`, add this entry to your MCP configuration.
+Choose **Codex**, **Claude Code**, **Cursor** or **manual**. Setup shows the command or JSON before asking to change user settings. For a preview after installation, run the following.
+
+```bash
+source .venv/bin/activate
+kestrel setup --dry-run --client codex --approvals mac
+```
+
+Run `kestrel setup` to resume. See [client setup and permissions](docs/CLIENTS.md) for examples, troubleshooting and removal. For manual setup, use the absolute executable path from `command -v kestrel` in your activated environment.
 
 ```json
 {
@@ -74,9 +77,21 @@ Kestrel queries live display metadata (`DeviceInfoService`) and refuses input on
 - `430 x 932` (`@3x`)
 - `440 x 956` (`@3x`)
 
+## Approvals
+
+By default, Kestrel asks on your Mac. Choose client forms during setup only if you trust your MCP client and its automation to answer on your behalf. Kestrel checks the capabilities of the current connection. A client without form support gets the Mac dialog instead.
+
+| Request | What happens |
+| --- | --- |
+| Observe, launch or scroll | Your client controls tool access. |
+| Type with paste | One clipboard prompt covers the proposed fields in this call. |
+| Read copied text | A separate prompt asks before sharing the iPhone clipboard. |
+| Commit a reviewed action | Check the target on your phone and approve once. |
+| Authentication | Take over on your phone. |
+
 ## Safety model
 
-- The standalone MCP process asks for confirmation in a local Mac dialog for actions classified as consequential. Check the actual iPhone screen and target before choosing **Approve once**. Denial, timeout, missing display or a changed screen blocks the request. The model cannot approve it. Consequential actions must run separately. Desktop engine hosts use `approval.decide`.
+- A client permission to run the tool does not approve a consequential action. Kestrel checks each classified action separately. Declining, cancelling or leaving a form unanswered for 45 seconds blocks that request. Desktop engine hosts use `approval.decide`.
 - MCP clients can cancel an active request with `notifications/cancelled`. Use the `stop` operation to interrupt all pending work. A dispatched input can still finish. Observe the result before deciding what to do next.
 - **Local processing.** Engine capture frames stay in memory, preview sockets are `0600` local UNIX domain sockets, and there is no telemetry or persistent background daemon.
 

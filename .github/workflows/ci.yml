@@ -35,6 +35,11 @@ jobs:
           HOME="$TMPHOME" KESTREL_STATE_DIR="$TMPHOME/state" kestrel doctor --offline --json
           rm -rf "$TMPHOME"
 
+      - name: Check setup and MCP form denial without a device
+        run: |
+          kestrel setup --dry-run --client manual --approvals mac
+          python scripts/check_client_approval.py
+
       - name: Build native capture helper
         run: |
           swiftc -typecheck src/kestrel/native/PhoneStream.swift

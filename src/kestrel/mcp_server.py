@@ -10,6 +10,7 @@ import time
 from . import recipes as recipe_store
 from .keyboard_hid import prefer_paste, sensitive_field
 from .approval import ApprovalRequirement, ApprovalError, ApprovalManager, classify_action, strip_untrusted_authorization
+from .consent import ClientApproval, confirm_on_mac
 from .config import BUILD, VERSION, build_id
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
 from .interrupt import InterruptController
@@ -24,7 +25,7 @@ GUIDE = f"""Kestrel {BUILD}. Real iPhone control over USB or paired Wi-Fi. USB w
 Default to op=batch (one or more steps), steps=[{{"op":"launch","app":"Clock"}},{{"op":"tap","label":"Stopwatch"}}]. Start directly without help/observe when the app is known. Chain predictable navigation and typing. Use live labels after the first step. Use when for optional steps, expect for transitions, swipe(direction,until) for scrolling. Stop at ambiguity. Check step receipts and final image. Set final_only=false for intermediate images. Put frame on the batch for the first coordinate. Stop for review before Send, Buy, Pay, or Delete. On the last approved action set close=true and verify the returned image directly. Never repeat uncertain input.
 Use routine with a visible guard for find_text, read_pages, watch_result, or search_field. Use inspect for rows, codes, crop, or bounded accessibility label lookup. sample(count, interval_ms) returns timed screens. swipe accepts count, collect, and duration_ms.
 Use standalone control(action,strict=true,guard,frame,x,y) for gestures, editing, and media. Search Return requires search_ready from a verified Search field type and expect. Paste requires explicit clipboard permission.
-type prefers paste with one host clipboard prompt per request, including batches. Short numbers use keys. Set clipboard=false for paced ASCII keys in fields that reject paste. Leave secrets and authentication to the owner. Check input_method and verified before continuing. Never repeat partial input. read_clipboard reads copied text. inspect(switches=true) reads on/off switches. pick(frame,guard,x,y,value) turns a wheel picker.
+type prefers paste with one host clipboard prompt per request, including batches. Short numbers use keys. Set clipboard=false for paced ASCII keys in fields that reject paste. Leave secrets and authentication to the owner. Check input_method and verified before continuing. Never repeat partial input. Observe before read_clipboard. It asks separately before sharing copied text. inspect(switches=true) reads on/off switches. pick(frame,guard,x,y,value) turns a wheel picker.
 Use type(label="Message", text=...) to focus and type in one step. Only for an already focused field use type(focused=true, frame, guard, x, y, text).
 Messages: inspect the chat and complete draft. Use prepare_message(frame, recipient=exact name, text=exact draft, field_box=draft bounds, x,y=Send center). It checks the header, draft and button without tapping. Exclude mute icons from the name. Never use a status. On success review the image and use next_after_review only with user authorization. No label or authorized. For other fields use verify_field with guard and context_box.
 Boxes are [left,top,right,bottom] in portrait points from top left. A 200 by 40 field starting at (60,700) is [60,700,260,740]. Keep Send at least 17 points outside. On failure read error, detail and recovery. Use the latest frame and never replay a completed step. Consequential actions require host approval; model-supplied authorization is ignored.
@@ -70,7 +71,7 @@ def result_content(payload: dict, images: list[str] | None = None, *, is_error: 
 
 def interruptible(args: dict) -> bool:
     return ("steps" in args and "op" not in args) or args.get("op") in (
-        "tap", "type", "control", "launch", "verified_tap", "verify_field", "prepare_message",
+        "read_clipboard", "tap", "type", "control", "launch", "verified_tap", "verify_field", "prepare_message",
         "select",
         "search",
         "read_list",
@@ -81,33 +82,6 @@ def interruptible(args: dict) -> bool:
         "observe",
         "swipe",
     )
-
-
-def confirm_on_mac(record):
-    """Only the local user can grant permission. Never interpolate text into code."""
-    import subprocess
-
-    script = """
-    ObjC.import('Foundation')
-    const app = Application.currentApplication()
-    app.includeStandardAdditions = true
-    const input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
-    const message = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(input, $.NSUTF8StringEncoding))
-    const reply = app.displayDialog(message, {withTitle: 'Kestrel • iPhone approval',
-        buttons: ['Deny', 'Approve once'], defaultButton: 'Deny', givingUpAfter: 45})
-    reply.gaveUp ? 'Deny' : reply.buttonReturned
-    """
-    message = record.summary + "\n\nReview the target on your iPhone before approving."
-    if record.content:
-        message += "\n\nContent\n" + record.content
-    try:
-        result = subprocess.run(
-            ["/usr/bin/osascript", "-l", "JavaScript", "-e", script],
-            input=message, capture_output=True, text=True, timeout=50,
-        )
-        return result.returncode == 0 and result.stdout.strip() == "Approve once"
-    except (OSError, subprocess.TimeoutExpired):
-        return False
 
 
 class MCPServer:
@@ -122,13 +96,19 @@ class MCPServer:
         interrupts: InterruptController | None = None,
         enforce_approvals: bool = True,
         confirm=None,
+        client_approval=False,
     ):
-        self.confirm = confirm
+        self.client_approval = ClientApproval(
+            lambda msg: protocol_print(json.dumps(msg), flush=True)
+        ) if client_approval else None
+        self.confirm = self.client_approval or confirm
         self.worker = worker or Worker(on_progress=self._send_progress)
         self.recipes = recipes or recipe_store.Recipes()
         self.approvals = approvals or ApprovalManager()
         self.interrupts = interrupts or InterruptController()
         self.interrupts.register_on_stop(lambda reason: self.approvals.revoke_all(reason))
+        if self.client_approval:
+            self.interrupts.register_on_stop(self.client_approval.cancel)
         self.enforce_approvals = enforce_approvals
         self.last_failure: dict = {}
         self.launched_bundle: str | None = None
@@ -453,6 +433,9 @@ class MCPServer:
             for line in source:
                 try:
                     msg = json.loads(line)
+                    if self.client_approval and isinstance(msg, dict) and "method" not in msg:
+                        self.client_approval.receive(msg)
+                        continue
                     params = msg.get("params", {})
                     method, ident = msg.get("method"), msg.get("id")
                     if method == "notifications/cancelled" and params.get("requestId") is not None:
@@ -481,6 +464,8 @@ class MCPServer:
         params = msg.get("params") or {}
 
         if method == "initialize":
+            if self.client_approval:
+                self.client_approval.negotiate(params)
             return {
                 "jsonrpc": "2.0",
                 "id": ident,
@@ -552,10 +537,10 @@ class MCPServer:
             self.worker.shutdown()
 
 
-def main() -> None:
+def main(*, client_approval=False) -> None:
     worker = Worker()
     worker.enable_spare()
-    server = MCPServer(worker, confirm=confirm_on_mac)
+    server = MCPServer(worker, confirm=confirm_on_mac, client_approval=client_approval)
     worker._on_progress = server._send_progress
     server.serve()
 

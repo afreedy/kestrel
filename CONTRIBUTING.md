@@ -1,8 +1,10 @@
 # Contributing to Kestrel
 
-Follow the [install instructions](README.md#install) through the Python package installation. You can run the offline checks without pairing an iPhone.
+Run `./install.sh --dry-run --client manual --approvals mac` to install without pairing or writing client settings. You can run the offline checks without pairing an iPhone.
 
 ```bash
+source .venv/bin/activate
+python -m pip install --no-deps -e .
 python -B -m unittest discover -s tests
 kestrel doctor --offline --json
 python scripts/privacy_audit.py

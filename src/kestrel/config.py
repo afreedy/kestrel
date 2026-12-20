@@ -78,6 +78,8 @@ SOURCES = (
     "pairing.py",
     "doctor.py",
     "cli.py",
+    "consent.py",
+    "setup.py",
     "native/PhoneStream.swift",
 )
 

@@ -14,12 +14,14 @@ The MCP client receives screenshots and recognized text. Its provider may proces
 
 ## Clipboard use
 
-For ordinary text, the Mac asks once per request before using the iPhone
+For ordinary text, Kestrel asks once per request before using the iPhone
 clipboard. Review the proposed values before approving. Kestrel temporarily
 reads the previous clipboard and tries to restore it after each paste if it
 still contains the pasted text. Sync or interruption can leave text on the
 clipboard. Use `clipboard: false` for keyboard-only ASCII input. Keep passwords,
 verification codes and other secrets out of requests.
+
+Reading copied text requires separate approval. The client receives up to 4,000 characters. With client approvals enabled, the form can include the requested target, draft text and proposed clipboard values. Client logs and automated hooks may see these details. Use Mac dialogs to keep approval prompts local.
 
 ## Clearing data and uninstalling
 
@@ -32,9 +34,9 @@ kestrel pair --unpair
 Remove all Kestrel state and local caches:
 
 ```bash
-rm -rf ~/.local/share/kestrel "~/Library/Application Support/Kestrel"
+rm -rf ~/.local/share/kestrel "$HOME/Library/Application Support/Kestrel"
 ```
 
 ## Notes for AI integrations
 
-When Kestrel is connected to an external AI model (through the future desktop app or MCP), only the observations and action results you explicitly pass to that provider leave your Mac. Continuous preview video never needs to be sent to a remote model.
+Your MCP client controls what it forwards to a model provider. Check its privacy settings before opening private apps.

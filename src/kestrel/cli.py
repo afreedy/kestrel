@@ -99,7 +99,7 @@ def _cmd_engine(_args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(_args: argparse.Namespace) -> int:
-    mcp_main()
+    mcp_main(client_approval=_args.approvals == "client")
     return 0
 
 
@@ -152,6 +152,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="Show Kestrel version and build ID.")
     sub = parser.add_subparsers(dest="command")
 
+    from .setup import CLIENTS, setup
+    wizard = sub.add_parser("setup", help="Pair, check capture and connect an MCP client.")
+    wizard.add_argument("--client", choices=CLIENTS)
+    wizard.add_argument("--approvals", choices=("mac", "client"))
+    wizard.add_argument("--dry-run", action="store_true", help="Preview client registration without accessing your phone.")
+    wizard.set_defaults(func=setup)
+
     p_pair = sub.add_parser("pair", help="Pair and pin a USB iPhone for Kestrel.")
     p_pair.add_argument("--list", action="store_true", help="List connected USB iOS devices.")
     p_pair.add_argument("--udid", help="Select a specific USB UDID when multiple devices are connected.")
@@ -170,6 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eng.set_defaults(func=_cmd_engine)
 
     p_mcp = sub.add_parser("mcp", help="Run the optional standalone MCP stdio server.")
+    p_mcp.add_argument("--approvals", choices=("mac", "client"), default="mac",
+                       help="Use Mac dialogs or trust MCP client forms with Mac fallback.")
     p_mcp.set_defaults(func=_cmd_mcp)
 
     p_stream = sub.add_parser("stream", help="Expose the live capture preview stream over a UNIX socket or NDJSON.")
