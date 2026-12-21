@@ -423,7 +423,7 @@ class Diagnosis(unittest.TestCase):
         moved = Screen(None, (Line("see you at 5", (20, 300, 300, 320), 1.0),))
         self.assertEqual(readback.diagnose(empty, moved, a, (100, 610))["status"], "elsewhere")
         self.assertEqual(readback.diagnose(self.field("see you at 5", 1.0), self.field("see you at 5"), a, (100, 610))["status"], "already_present")
-        self.assertEqual(set(readback.RECOVERY), {"already_present", "near_match", "elsewhere", "absent"})
+        self.assertEqual(set(readback.RECOVERY), {"already_present", "near_match", "elsewhere", "partial", "absent"})
 
     def test_failure_detail(self):
         s = Screen(None, (Line("AlexRivera", (10, 10, 100, 30)), Line("Settings", (10, 50, 100, 70))))

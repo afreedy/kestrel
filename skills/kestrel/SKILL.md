@@ -40,7 +40,7 @@ If the task depends on what is already open, observe once. Keep the same session
 
 ## Review and recover
 
-Keep sends, payments, purchases, deletions and other consequential actions out of batches. Check the account, destination, content, attachments and user authorization. For an existing message use `prepare_message` with the current frame, exact recipient, entire draft, field bounds and Send center. Inspect the result before using `next_after_review`. For other fields use `verify_field`. Leave authentication and secrets to the owner.
+Keep sends, payments, purchases, deletions and other consequential actions out of batches. Check the account, destination, content, attachments and user authorization. For every message, including icon sends, use `prepare_message` with the current frame, exact recipient without navigation or mute icons, entire intended draft, field bounds and Send center. Inspect the result before using `next_after_review`. For other fields use `verify_field`. Leave authentication and secrets to the owner.
 
 Check `error`, `detail`, `recovery`, `steps` and `checkpoint`. A missed expectation can follow a successful input. If the outcome is clear, resume only unfinished steps. Use `inspect_failure` for a missing receipt. Never replay a completed or uncertain action. Stop on denial, takeover, interruption or a busy device. Wait for handback before resuming.
 
