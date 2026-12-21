@@ -318,7 +318,7 @@ SCHEMA = obj(
         "recipient": string("prepare_message only. Exact visible recipient, excluding the mute icon."),
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
-        "capture": string("Omit for default Mirror video on USB and Wi-Fi. Use still at session start for playback checks.", enum=["video", "still"]),
+        "capture": string("Omit for default Mirror video on USB and Wi-Fi. Use still at session start for camera, microphone, playback or call tasks, because Mirror blocks the camera and microphone.", enum=["video", "still"]),
         "close": BOOL,
         **COMMON_PROPS,
         "inputs": {"type": "array", "items": string(), "minItems": 1, "maxItems": 12},
