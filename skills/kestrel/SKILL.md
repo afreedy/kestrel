@@ -15,6 +15,13 @@ For requested installation, follow the [agent installation guide](https://github
 
 Leave `capture` unset for the default Mirror video on USB and Wi-Fi. If diagnosing capture speed, check `startup.engine` on the first result. The accepted capture values are `video` and `still`.
 
+Choose the mode before opening the session. It applies until the session closes.
+
+- **Mirror video (default):** navigation, search, typing, scrolling, feeds and timed games. While it runs, iOS withholds the camera and microphone from Camera, Voice Memos and similar apps, so the viewfinder goes black and recordings come out empty.
+- **Still (`"capture":"still"`):** taking photos or video, camera screens in other apps, recording audio or voice notes, playback checks and tasks during a call. It is slower but leaves the sensors free.
+
+For a mixed task, do the fast part in Mirror, close the session, then open a fresh still session for the camera or microphone part. If a Mirror session fails with `media_in_use`, a sensor app is already in the foreground. Details and symptoms are in [capture modes](https://github.com/afreedy/kestrel/blob/main/docs/CAPTURE.md).
+
 Batch the longest predictable sequence of launches, taps, typing, scrolling and waits. Plan up to 32 actions including repeated swipes. The default budget is 12 seconds. For a longer predictable path use `budget_ms` up to 25000. Skip a separate help call, preliminary screenshot and connection check. For example, to open Stopwatch and leave the phone free afterward, use one call.
 
 ```json

@@ -88,6 +88,15 @@ USB takes priority. Close your session before changing connections. See [Appleâ€
 
 Kestrel defaults to **Mirror video over USB and Wi-Fi**. Leave `capture` unset for normal tasks. The first result reports the active engine in `startup.engine`.
 
+Kestrel has two capture modes, chosen per session:
+
+| Mode | Use for | Note |
+| --- | --- | --- |
+| Mirror video (default) | Navigation, typing, scrolling, feeds, games | Fast. iOS withholds the camera and microphone from apps like Camera and Voice Memos while it runs |
+| Still (`"capture":"still"`) | Taking photos or video, recording audio, voice notes, playback checks, tasks during calls | Slower, but leaves the camera and microphone free |
+
+See [capture modes](docs/CAPTURE.md) for the decision guide, symptoms such as a black viewfinder, and how to investigate similar issues.
+
 Kestrel tells agents to batch the longest predictable sequence of navigation, typing and scrolling into one call. The agent checks the final image and each step result, then pauses for decisions or actions that need review. Kestrel sends these instructions when a client connects and lists the tool. No extra skill installation is required. For example, an agent can open Clock, select Stopwatch and release the phone in one call.
 
 ```json
