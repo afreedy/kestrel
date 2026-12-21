@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/kestrel-logo.svg" alt="Kestrel logo" width="96" height="96"></p>
+
 # Kestrel
 
 Control a real iPhone from your MCP client. Kestrel runs on an Apple Silicon Mac and connects to one paired iPhone over USB or Wi-Fi. Your agent can read the screen, open apps, type and check what happened after each action.
