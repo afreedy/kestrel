@@ -78,16 +78,16 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(readback.header_anchor(s, dict(self.args, guard=line.text)))
             self.assertIsNone(readback.header_anchor(s, dict(self.args, guard="Sa")))
 
-    def composer(self, name="Sam ›", color=130, value="Hello"):
+    def composer(self, name="Sam ›", color=130, value="Hello", top=76, mid=83):
         image = Image.new("RGB", (440, 956), "#111133")
         draw = ImageDraw.Draw(image)
         draw.text((118, 75), "Sam", fill="white")
-        draw.line([(143, 78), (148, 83), (143, 88)], fill=(color,) * 3)
+        draw.line([(143, mid - 5), (148, mid), (143, mid + 5)], fill=(color,) * 3)
         draw.rounded_rectangle((377, 875, 426, 909), 17, fill="#0066ef")
         draw.polygon([(393, 886), (411, 884), (403, 900), (400, 893)], fill="white")
         buf = io.BytesIO()
         image.save(buf, format="JPEG", quality=95)
-        screen = Screen(Frame(1, buf.getvalue()), (Line(name, (118, 76, 150, 90), 1),
+        screen = Screen(Frame(1, buf.getvalue()), (Line(name, (118, top, 150, 90), 1),
                                Line(value, (56, 884, 124, 900), 1)))
         args = dict(self.args, field_box=[48, 872, 360, 912], x=402, y=892)
         return screen, args
@@ -105,6 +105,11 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(readback.protected_target(literal, literal, dict(args, guard="Sam >")), readback.Match)
         partial, _ = self.composer(value="lo")
         self.assertEqual(readback.protected_target(first, partial, args).reason, "field_unverified")
+
+    def test_chevron_above_ocr_midpoint(self):
+        first, args = self.composer(top=78, mid=81)
+        second, _ = self.composer("Sam >", top=76, mid=81)
+        self.assertIsInstance(readback.protected_target(first, second, args), readback.Match)
 
     def test_partial_input_is_not_absent(self):
         for tail in ("world", "😭"):
