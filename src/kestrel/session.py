@@ -562,6 +562,15 @@ class Session:
         self.refs.invalidate()
         self.reval_cache.invalidate("session_closed")
 
+    async def _foreground_bundle(self):
+        """Read the frontmost app bundle from the accessibility tree. None fails closed."""
+        rsd = getattr(getattr(self.device, "info", None), "rsd", None)
+        if rsd is None:
+            return None
+        tree, _ = await self.ax_reader.read_snapshot(rsd, geometry=self.geometry, mode="snapshot")
+        apps = getattr(tree, "apps", None) or ()
+        return apps[0].bundle_id if apps else None
+
     async def _build_structured_snapshot(self, screen, *, ax_hint=None, view="elements", transport="unknown"):
         decision = self.fast_path.decide(
             op="observe",
@@ -1132,6 +1141,9 @@ class Session:
 
         prev_screen = self.previous
         scoped = op == "tap" and "field_box" in a
+        a = {k: v for k, v in a.items() if k != "_assistant_app"}
+        if (scoped or op == "verify_field") and readback.assistant_scope(a):
+            a["_assistant_app"] = await self._foreground_bundle()
         if scoped or op == "verify_field":
             signature = tuple(a.get(k) for k in ("field_box", "context_box", "guard", "text", "x", "y"))
             if not self.token or self.token != a.get("frame") or in_batch:

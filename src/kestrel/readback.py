@@ -4,6 +4,7 @@ import re
 
 from PIL import ImageChops, ImageStat
 
+from .config import ASSISTANT_BUNDLES, ASSISTANT_GUARD
 from .geometry import DEFAULT_GEOMETRY, resolve_geometry
 from .screen import CJK
 from .targeting import Match, Miss
@@ -165,6 +166,11 @@ def header_anchor(screen, a):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def assistant_scope(a):
+    """A recipient-less draft in a chat assistant app, anchored by its verified bundle."""
+    return a.get("guard") == ASSISTANT_GUARD
+
+
 def stable_header(previous, current, a):
     """Only scope approval to a named, visually stable conversation header."""
     box = a.get("context_box")
@@ -173,7 +179,7 @@ def stable_header(previous, current, a):
     geom = resolve_geometry(current)
     if box[3] > geom.height // 4 or previous.image.size != current.image.size:
         return False
-    for screen in (previous, current):
+    for screen in (() if assistant_scope(a) else (previous, current)):
         line = header_anchor(screen, a)
         if not line or line.confidence is None or line.confidence < 0.7:
             return False
@@ -221,6 +227,9 @@ def protected_target(previous, current, a):
     box = a["field_box"]
     if previous is None or overlaps(button, box) or not geom.contains_point(x, y, margin=16):
         return Miss("invalid_control_region")
+    assistant = assistant_scope(a)
+    if assistant and a.get("_assistant_app") not in ASSISTANT_BUNDLES:
+        return Miss("assistant_app_unverified")
     if header_scope(previous, a) and not stable_header(previous, current, a):
         return Miss("context_unverified")
     anchors = []
@@ -228,8 +237,8 @@ def protected_target(previous, current, a):
     for s in previous, current:
         if visible_state(s):
             return Miss("handoff_required")
-        anchor = header_anchor(s, a)
-        if (
+        anchor = None if assistant else header_anchor(s, a)
+        if not assistant and (
             not anchor
             or anchor.confidence is None
             or anchor.confidence < 0.7
@@ -237,11 +246,12 @@ def protected_target(previous, current, a):
             or overlaps(anchor.box, button)
         ):
             return Miss("context_unverified")
-        anchors.append(anchor)
+        if anchor:
+            anchors.append(anchor)
         fields.append(sorted(s.within(box), key=lambda l: l.center[1]))
         if not boxed(s, box, a["text"]) or any(l.confidence is None for l in s.within(box)):
             return Miss("field_unverified")
-    if any(abs(u - v) > 3 for u, v in zip(anchors[0].center, anchors[1].center)):
+    if anchors and any(abs(u - v) > 3 for u, v in zip(anchors[0].center, anchors[1].center)):
         return Miss("context_moved")
     if len(fields[0]) != len(fields[1]) or any(
         u.text != v.text or any(abs(i - j) > 3 for i, j in zip(u.center, v.center))

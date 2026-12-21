@@ -1,0 +1,52 @@
+import unittest
+
+from kestrel import readback
+from kestrel.config import ASSISTANT_GUARD, needs_review
+from kestrel.validator import simplify, validate
+
+BASE = {"op": "prepare_message", "frame": "f1", "text": "Hi there",
+        "field_box": [20, 770, 380, 830], "x": 405, "y": 850}
+
+
+class AssistantSendTests(unittest.TestCase):
+    def test_recipient_optional_maps_to_assistant_scope(self):
+        validate(dict(BASE))
+        step = simplify(dict(BASE))
+        self.assertEqual(step["op"], "verify_field")
+        self.assertTrue(readback.assistant_scope(step))
+
+    def test_recipient_kept_for_people(self):
+        step = simplify(dict(BASE, recipient="Sam"))
+        self.assertEqual(step["guard"], "Sam")
+        self.assertFalse(readback.assistant_scope(step))
+
+    def test_send_flag_and_close(self):
+        validate(dict(BASE, send=True, close=True))
+        with self.assertRaises(ValueError):
+            validate(dict(BASE, close=True))
+        self.assertNotIn("send", simplify(dict(BASE, send=True)))
+
+    def test_guard_sentinel_cannot_be_supplied(self):
+        with self.assertRaises(ValueError):
+            validate(dict(BASE, recipient=ASSISTANT_GUARD))
+
+    def test_assistant_needs_verified_bundle(self):
+        a = dict(simplify(dict(BASE)), _assistant_app="net.whatsapp.WhatsApp")
+        class Screen:
+            frame = None
+            size = [440, 956]
+        try:
+            miss = readback.protected_target(Screen(), Screen(), a)
+        except Exception:
+            self.fail("bundle check should fail closed before reading pixels")
+        self.assertEqual(getattr(miss, "reason", None), "assistant_app_unverified")
+
+    def test_review_list_trimmed(self):
+        for label in ("Share", "Like", "Follow", "Allow", "Accept", "Sign in", "Log in"):
+            self.assertFalse(needs_review(label), label)
+        for label in ("Send", "Buy", "Pay", "Delete", "Post", "Transfer"):
+            self.assertTrue(needs_review(label), label)
+
+
+if __name__ == "__main__":
+    unittest.main()

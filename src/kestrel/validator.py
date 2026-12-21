@@ -4,7 +4,7 @@ Validates every action against the active ScreenGeometry before any device call.
 Replaces private plugin schema validators with a small self-contained validator.
 """
 
-from .config import ACTIONS, DEFAULT_MS, MAX_MS, needs_review
+from .config import ACTIONS, ASSISTANT_GUARD, DEFAULT_MS, MAX_MS, needs_review
 from .geometry import DEFAULT_GEOMETRY, MAX_SUPPORTED_HEIGHT, MAX_SUPPORTED_WIDTH, ScreenGeometry
 from .plans import bind, checked_expectation, semantic_target
 from .routines import NAMES, expand
@@ -370,7 +370,9 @@ SCHEMA = obj(
     {
         "op": string("Default to batch for the longest predictable path. Keep consequential actions separate. setup pairs or checks a phone during onboarding only.", enum=list(OPS)),
         "enable_wifi": {**BOOL, "description": "setup only. Enable persistent wireless connections over USB if explicitly requested."},
-        "recipient": string("prepare_message only. Exact visible recipient, excluding mute icons and navigation chevrons."),
+        "recipient": string("prepare_message only. Exact visible recipient, excluding mute icons and navigation chevrons. "
+                            "Omit for chat assistant apps (ChatGPT, Claude, Gemini) that have no recipient header."),
+        "send": {**BOOL, "description": "prepare_message only. Tap Send in the same call once the draft and recipient check pass."},
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
         "capture": string("Omit for default Mirror video on USB and Wi-Fi. Use still at session start for camera, microphone, playback or call tasks, because Mirror blocks the camera and microphone.", enum=["video", "still"]),
@@ -515,7 +517,8 @@ def simplify(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> dict:
     if op == "batch":
         a["steps"] = [simplify(step, geometry=geometry) for step in a["steps"]]
     elif op == "prepare_message":
-        a.update(op="verify_field", guard=a.pop("recipient"))
+        a.pop("send", None)
+        a.update(op="verify_field", guard=a.pop("recipient", ASSISTANT_GUARD))
         a.setdefault("context_box", [0, geometry.status_bar_height, geometry.width, geometry.height // 7])
     elif op == "verified_tap":
         a.update(op="tap", strict=True)
@@ -553,11 +556,15 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
     if "inputs" in args:
         return validate(bind(args), geometry=geometry)
     if args["op"] == "prepare_message":
-        required = {"op", "recipient", "text", "frame", "field_box", "x", "y"}
-        if not required <= args.keys() or args.keys() - required - {"context_box"}:
-            raise ValueError("prepare_message needs frame, recipient, text, field_box and Send x,y. "
-                             "Only context_box is optional. Keep the session open for review.")
-        step = simplify(args, geometry)
+        required = {"op", "text", "frame", "field_box", "x", "y"}
+        if not required <= args.keys() or args.keys() - required - {"recipient", "context_box", "send", "close"}:
+            raise ValueError("prepare_message needs frame, text, field_box and Send x,y. "
+                             "recipient, context_box, send and close are optional. Omit recipient only in chat assistant apps.")
+        if args.get("close") and not args.get("send"):
+            raise ValueError("Keep the session open for review, or pass send=true to send in the same call")
+        if args.get("recipient") == ASSISTANT_GUARD:
+            raise ValueError("Use a real recipient or omit it")
+        step = simplify({k: v for k, v in args.items() if k != "close"}, geometry)
         validate(step, geometry)
         if step["context_box"][3] > geometry.height // 4:
             raise ValueError("Use the recipient header in the top quarter of the screen")

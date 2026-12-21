@@ -51,6 +51,10 @@ EXAMPLES = {
     "draft_in_reviewed_chat": {"op": "type", "label": "Message", "guard": "Sam", "text": "Hello"},
     "check_existing_draft": {"op": "prepare_message", "frame": "latest-frame", "recipient": "Sam",
                              "text": "Hello", "field_box": [60, 700, 260, 740], "x": 330, "y": 720},
+    "send_message": {"op": "prepare_message", "frame": "latest-frame", "recipient": "Sam", "text": "Hello",
+                     "field_box": [60, 700, 260, 740], "x": 330, "y": 720, "send": True, "close": True},
+    "send_to_assistant": {"op": "prepare_message", "frame": "latest-frame", "text": "Hi there",
+                          "field_box": [20, 770, 380, 830], "x": 405, "y": 850, "send": True},
 }
 
 output_lock = threading.Lock()
@@ -217,6 +221,29 @@ class MCPServer:
         return None
 
     def handle_call(self, params: dict) -> dict:
+        raw = params.get("arguments", {})
+        if not (isinstance(raw, dict) and raw.get("op") == "prepare_message" and raw.get("send") is True):
+            return self._handle_call(params)
+        # One-call send: verify the draft, then run the normal verified_tap path,
+        # including any configured approval. A failed check sends nothing.
+        try:
+            validate(raw, geometry=self.geometry)
+        except ValueError as exc:
+            return result_content({"error": str(exc), "executed": False})
+        checked = self._handle_call({**params, "arguments": {k: v for k, v in raw.items() if k not in ("send", "close")}})
+        report = json.loads(checked["content"][0]["text"])
+        if report.get("error") or not report.get("next_after_review"):
+            return checked
+        tap = dict(report["next_after_review"])
+        if not raw.get("close"):
+            tap.pop("close", None)
+        sent = self._handle_call({**params, "arguments": tap})
+        result = json.loads(sent["content"][0]["text"])
+        result["prepared"] = {"verified": True, "evidence": report.get("evidence"), "frame": report.get("frame")}
+        sent["content"][0]["text"] = json.dumps(result, ensure_ascii=False)
+        return sent
+
+    def _handle_call(self, params: dict) -> dict:
         entered = time.monotonic_ns()
         gap = None if self.last_return is None else round((entered - self.last_return) / 1e6, 2)
         worker_start = worker_end = None
@@ -406,6 +433,9 @@ class MCPServer:
             "Unlock the paired phone or close Notification Center before continuing": "Ask the owner to unlock the phone or close Notification Center, then observe again. Nothing was done.",
             "Wake and unlock the paired phone before continuing": "Ask the owner to wake and unlock the phone, then observe again. Nothing was done.",
             "wifi_unavailable": TIPS["wifi"],
+            "media_in_use": "The phone's microphone or camera is busy, usually a dictation keyboard such as Wispr Flow, "
+                            "a call, Voice Memos or Camera. Ask the owner to stop dictation or switch keyboards, then retry once. "
+                            "capture=still can look but cannot type. Nothing was done.",
             "screen_capture_unavailable": "The Mac lost the phone screen. Ask the owner to unplug and replug the USB cable, then observe again. Nothing was done.",
         }.get(data.get("error"))
         if data.get("error") == "Missing paired iPhone identity":
@@ -419,8 +449,10 @@ class MCPServer:
                     "content_changed": "Inspect the new screen. For a complete visible field, use verify_field before a separately authorized strict tap.",
                     "context_unverified": "Inspect detail.observed_header. Check the recipient and bounds. "
                                           "Never substitute a status or guess a name.",
-                    "message_verification_required": "Possible Send control. Use prepare_message with the exact recipient "
-                                                     "and full intended draft. Inspect the result before verified_tap.",
+                    "message_verification_required": "Possible Send control. Use prepare_message(send=true) with the exact "
+                                                     "recipient and full intended draft. In ChatGPT, Claude or Gemini omit recipient.",
+                    "assistant_app_unverified": "No recipient was given, but the foreground app is not a known chat assistant. "
+                                                "Pass the exact recipient from the header.",
                     "field_unverified": "Check the entire visible field and its bounds. Never substitute a fragment.",
                     "no_unique_exact_fallback": "Choose a unique exact label or narrow the region.",
                     "target_not_found": "No line matched the label. detail.closest lists near spellings on this frame.",
