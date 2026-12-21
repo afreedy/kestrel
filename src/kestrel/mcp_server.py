@@ -312,7 +312,12 @@ class MCPServer:
                             action=args,
                             current_screen=None,
                         )
-                        args = dict(args, _engine_approved=True, _reviewed_frame=self.last_frame_id)
+                        args = dict(args, _engine_approved=True)
+                        # Without a prompt, the live strict locator already checks the frame,
+                        # guard and pixels and can resolve OCR noise before tapping.
+                        if not (self.policy == "none" and args["op"] == "tap"
+                                and args.get("strict") and "field_box" not in args):
+                            args["_reviewed_frame"] = self.last_frame_id
                     except ApprovalError as exc:
                         return result_content(
                             {"error": exc.code, "message": str(exc), "executed": False, "recoverable": True}

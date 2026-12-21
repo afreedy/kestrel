@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from kestrel.bridge import Result
+from kestrel.bridge import GuardMiss, Result
 from kestrel.consent import configured_without_prompts
 from kestrel.mcp_server import MCPServer
 from kestrel.screen import Line, Screen
@@ -34,8 +34,9 @@ class FullAccess(unittest.TestCase):
 
                 async def tap(locate, **kwargs):
                     point = locate(current)
-                    if point is not None:
-                        taps.append(point)
+                    if point is None:
+                        raise GuardMiss("guard_changed")
+                    taps.append(point)
                     return Result(1, 2, 3, 1)
 
                 device.tap_on.side_effect = tap
@@ -50,4 +51,6 @@ class FullAccess(unittest.TestCase):
                     "kestrel.session.preview", new=AsyncMock(return_value=current)
                 ), patch("kestrel.targeting._read_detail", return_value=("Example",)):
                     response = server.handle_call({"_batch_id": 1, "arguments": args})
-                self.assertEqual(taps, [(292, 833)] if allowed else [], json.loads(response["content"][0]["text"]))
+                result = json.loads(response["content"][0]["text"])
+                self.assertEqual(result["executed"], allowed, result)
+                self.assertEqual(taps, [(292, 833)] if allowed else [])
