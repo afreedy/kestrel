@@ -2,7 +2,7 @@
 
 Control a real iPhone from your MCP client. Kestrel runs on an Apple Silicon Mac and connects to one paired iPhone over USB or Wi-Fi. Your agent can read the screen, open apps, type and check what happened after each action.
 
-**Developer alpha** · [Manual install](#install) · [Connect your client](#connect-your-client) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
+**Early developer alpha.** Expect rough edges, breaking changes and limited device coverage. · [Roadmap](#where-kestrel-is-going) · [Manual install](#install) · [Connect your client](#connect-your-client) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Ask your agent to set it up
 
@@ -93,6 +93,19 @@ Kestrel tells agents to batch the longest predictable sequence of navigation, ty
 ```
 
 Clients that support skills can also use the [Kestrel skill](skills/kestrel/SKILL.md). For more examples, recovery steps and approval diagnostics, call the tool with `{"op":"help"}`. This call works without opening a phone session.
+
+## Where Kestrel is going
+
+Kestrel is an early developer alpha. Today it's a local MCP server for developers who want their agent to use a real iPhone.
+
+The end goal is something like OpenAI's Skydive, built for iPhone. You talk to your phone, it works through your apps while you watch, and you can change your mind or take over at any point.
+
+- Now: the MCP server, with USB and Wi-Fi, approvals and agent-guided setup.
+- Next: a Mac app with a small floating window. Speak or type what you want, watch your phone do it and stop it whenever you like. No terminal required.
+- Then: an iPhone companion app with voice, on-phone approvals and Live Activity controls. Your Mac keeps handling execution in the background.
+- Later: a conversational agent that remembers context mid-task and works when you're away from your Mac.
+
+iOS doesn't let one app control another, so for now Kestrel needs a paired Mac to drive the phone. Track progress in the [alpha checklist](docs/MCP-RELEASE.md).
 
 ## For developers
 
