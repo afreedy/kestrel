@@ -180,6 +180,7 @@ def _cmd_harness_bridge(args: argparse.Namespace) -> int:
         upstream_url=args.upstream_url or "",
         upstream_api_key=api_key,
         planner_command=shlex.split(args.planner_cmd) if args.planner_cmd else [],
+        executor_command=shlex.split(args.executor_cmd) if args.executor_cmd else [],
         models=models,
         default_model=args.default_model or (str(models[0]["id"]) if models else ""),
         default_reasoning_effort=args.default_reasoning or "",
@@ -342,6 +343,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bridge.add_argument("--upstream-url", help="Upstream base URL for openai_compatible or anthropic_compatible harnesses.")
     p_bridge.add_argument("--upstream-key-env", help="Environment variable holding upstream API key.")
     p_bridge.add_argument("--planner-cmd", help="Shell command for upstream-kind=command (reads plan JSON on stdin, outputs step JSON on stdout).")
+    p_bridge.add_argument("--executor-cmd", help="Optional command for /v1/harness/run (reads goal JSON on stdin, outputs result JSON on stdout).")
     p_bridge.add_argument("--models", help="Comma-separated model IDs (optionally provider:model@low|medium|high).")
     p_bridge.add_argument("--default-model", help="Default model ID.")
     p_bridge.add_argument("--default-reasoning", help="Default reasoning effort level.")

@@ -229,6 +229,18 @@ public struct HarnessDiscoveryResult: Sendable, Equatable {
     }
 }
 
+public struct HarnessRunResult: Sendable, Equatable {
+    public let ok: Bool
+    public let summary: String
+    public let stepsCompleted: Int
+
+    public init(ok: Bool, summary: String, stepsCompleted: Int) {
+        self.ok = ok
+        self.summary = summary
+        self.stepsCompleted = stepsCompleted
+    }
+}
+
 public enum HarnessClientError: Error, LocalizedError, Sendable, Equatable {
     case disclosureRequired
     case invalidEndpoint(String)
@@ -340,6 +352,54 @@ public struct HarnessClient: Sendable {
             throw HarnessClientError.httpFailure(status, preview)
         }
         return try Self.parsePlanResponse(data: data, kind: profile.kind)
+    }
+
+    /// Delegates a full goal to a linked Kestrel Harness Bridge (Mac-controlled Wi-Fi/USB execution)
+    /// when the optional on-phone runner is not running.
+    public func runRemoteGoal(
+        profile: HarnessProfile,
+        token: String?,
+        goal: String
+    ) async throws -> HarnessRunResult {
+        guard profile.disclosureAccepted else {
+            throw HarnessClientError.disclosureRequired
+        }
+        let model = profile.selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            throw HarnessClientError.modelNotSelected
+        }
+        let base = HarnessProfile.normalizeBaseURL(profile.baseURL)
+        guard let url = URL(string: "\(base)/v1/harness/run") else {
+            throw HarnessClientError.invalidEndpoint("\(base)/v1/harness/run")
+        }
+        var bodyObj: [String: Any] = [
+            "goal": goal,
+            "model": model,
+        ]
+        let effort = profile.selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effort.isEmpty && effort != "default" {
+            bodyObj["reasoning_effort"] = effort
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])
+        applyAuth(to: &req, kind: profile.kind, token: token)
+
+        let (data, status) = try await perform(req)
+        guard (200..<300).contains(status) else {
+            let preview = String(data: data.prefix(240), encoding: .utf8) ?? ""
+            throw HarnessClientError.httpFailure(status, preview)
+        }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw HarnessClientError.invalidResponse("Expected JSON object from /v1/harness/run.")
+        }
+        let ok = (obj["ok"] as? Bool) ?? true
+        let summary = (obj["summary"] as? String) ?? (obj["error"] as? String) ?? "Completed via \(profile.name)"
+        let steps = (obj["steps_completed"] as? NSNumber)?.intValue ?? 0
+        return HarnessRunResult(ok: ok, summary: summary, stepsCompleted: steps)
     }
 
     public func notifyStop(profile: HarnessProfile, token: String?) async {

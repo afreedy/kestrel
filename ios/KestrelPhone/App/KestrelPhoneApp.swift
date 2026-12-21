@@ -51,9 +51,10 @@ struct KestrelPhoneCompanionView: View {
                             .foregroundStyle(Color(hex: palette.textHex))
                         Text(subtitleText)
                             .font(.system(size: KestrelTokens.textMicro, weight: .medium, design: .monospaced))
-                            .tracking(0.6)
+                            .tracking(0.4)
                             .foregroundStyle(Color(hex: palette.secondaryHex))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     Spacer()
 
@@ -167,9 +168,12 @@ struct KestrelPhoneCompanionView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     HStack(spacing: KestrelTokens.space3) {
-                        Label(store.runnerOnline ? "Runner live" : "Runner offline", systemImage: store.runnerOnline ? "checkmark.circle.fill" : "circle.dashed")
+                        let bridgeReady = store.activeProfile?.kind == .kestrelBridge
+                        let statusIcon = store.runnerOnline ? "checkmark.circle.fill" : (bridgeReady ? "wifi" : "circle.dashed")
+                        let statusLabel = store.runnerOnline ? "Runner live" : (bridgeReady ? "Mac bridge ready" : "Runner offline")
+                        Label(statusLabel, systemImage: statusIcon)
                             .font(.system(size: KestrelTokens.textMicro, design: .monospaced))
-                            .foregroundStyle(Color(hex: store.runnerOnline ? palette.successHex : palette.secondaryHex))
+                            .foregroundStyle(Color(hex: (store.runnerOnline || bridgeReady) ? palette.successHex : palette.secondaryHex))
                         if let ms = store.runnerLatencyMs {
                             Text("\(ms) ms")
                                 .font(.system(size: KestrelTokens.textMicro, design: .monospaced))

@@ -17,6 +17,7 @@ actor MockOrchestratorRunner: PhoneRunnerExecuting {
     var freezeObservation = false
 
     func healthCheck() async -> Bool { healthy }
+    func setHealthy(_ val: Bool) { healthy = val }
 
     func observeScreen(maxDepth: Int, maxNodes: Int) async throws -> PhoneObservation {
         if !freezeObservation {
@@ -235,4 +236,32 @@ actor MockHarnessTransport: HarnessHTTPTransport {
     }
     let actions = await runner.executedActions
     #expect(actions.contains(.tapLabel("Send")))
+}
+
+@Test func orchestratorDelegatesToMacBridgeWhenLocalRunnerIsOffline() async throws {
+    let offlineRunner = MockOrchestratorRunner()
+    await offlineRunner.setHealthy(false)
+    let runJSON = Data(#"{"ok":true,"summary":"Opened Instagram and tapped first story","steps_completed":2}"#.utf8)
+    let transport = MockHarnessTransport(responses: [(runJSON, 200)])
+    let client = HarnessClient(transport: transport)
+    let orch = PhoneTaskOrchestrator(runner: offlineRunner, harnessClient: client)
+
+    let profile = HarnessProfile(
+        name: "Dispatch",
+        kind: .kestrelBridge,
+        baseURL: "http://127.0.0.1:8787",
+        selectedModel: "Codex:gpt-6.3-astra",
+        selectedReasoningEffort: "medium",
+        disclosureAccepted: true
+    )
+    let outcome = await orch.startGoal("open Instagram and tap first story", profile: profile, token: "tok")
+    if case .completed(let summary, let steps, let ind) = outcome {
+        #expect(summary == "Opened Instagram and tapped first story")
+        #expect(steps == 2)
+        #expect(!ind.macIndependent)
+    } else {
+        Issue.record("Expected remote bridge completion, got \(outcome)")
+    }
+    let reqPath = await transport.capturedRequests.first?.url?.path
+    #expect(reqPath == "/v1/harness/run")
 }

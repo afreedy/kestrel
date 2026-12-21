@@ -111,6 +111,38 @@ class TestIosHarnessBridgeAndSetup(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_harness_bridge_run_endpoint_with_executor_command(self):
+        exec_script = (
+            "import json, os, sys; "
+            "req = json.loads(sys.stdin.read()); "
+            "print(json.dumps({'ok': True, 'summary': f\"ran {req['goal']} via {os.environ.get('KESTREL_HARNESS_MODEL')}:{os.environ.get('KESTREL_HARNESS_REASONING_EFFORT')}\", 'steps_completed': 2}))"
+        )
+        cfg = HarnessBridgeConfig(
+            name="Run Harness",
+            bind_host="127.0.0.1",
+            port=0,
+            token="kht_run_tok",
+            executor_command=[sys.executable, "-c", exec_script],
+            advertise_bonjour=False,
+        )
+        server = HarnessBridgeServer(cfg)
+        server.start_background()
+        try:
+            body = json.dumps({"goal": "open Clock", "model": "Codex:gpt-6.3-astra", "reasoning_effort": "low"}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.port}/v1/harness/run",
+                data=body,
+                headers={"Authorization": "Bearer kht_run_tok", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                out = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["steps_completed"], 2)
+            self.assertIn("Codex:gpt-6.3-astra:low", out["summary"])
+        finally:
+            server.stop()
+
     def test_ios_setup_diagnostics_and_dry_run_never_leak_personal_info(self):
         prefix = derive_bundle_prefix("TEAM123456")
         self.assertEqual(prefix, "dev.kestrel.team123456")

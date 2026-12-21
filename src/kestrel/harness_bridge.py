@@ -103,6 +103,7 @@ class HarnessBridgeConfig:
     upstream_url: str = ""
     upstream_api_key: str = ""
     planner_command: list[str] = field(default_factory=list)
+    executor_command: list[str] = field(default_factory=list)
     models: list[dict[str, Any]] = field(default_factory=list)
     default_model: str = ""
     default_reasoning_effort: str = ""
@@ -110,13 +111,14 @@ class HarnessBridgeConfig:
 
 
 class HarnessBridgeRuntime:
-    """Core logic for model discovery, planning dispatch, auth, and cancellation."""
+    """Core logic for model discovery, planning dispatch, Mac phone execution, auth, and cancellation."""
 
     def __init__(self, config: HarnessBridgeConfig):
         self.config = config
         self._cancel_event = threading.Event()
         self._active_proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
+        self._active_worker: Any | None = None
 
     def authorize(self, auth_header: str | None) -> bool:
         expected = self.config.token.strip()
@@ -138,6 +140,13 @@ class HarnessBridgeRuntime:
                     proc.terminate()
                 except OSError:
                     pass
+            worker = self._active_worker
+            self._active_worker = None
+        if worker is not None:
+            try:
+                worker.shutdown()
+            except Exception:
+                pass
         return {"stopped": True}
 
     def list_models(self) -> list[dict[str, Any]]:
@@ -191,6 +200,181 @@ class HarnessBridgeRuntime:
         if reasoning:
             out["reasoning_effort"] = reasoning
         return out
+
+    def run_goal(self, request_body: dict[str, Any]) -> dict[str, Any]:
+        """Execute a full phone goal through either a custom executor command or Kestrel's Mac engine."""
+        self._cancel_event.clear()
+        goal = str(request_body.get("goal") or "").strip()
+        if not goal:
+            raise ValueError("Missing 'goal'")
+        model = str(request_body.get("model") or self.config.default_model or "").strip()
+        reasoning = str(request_body.get("reasoning_effort") or self.config.default_reasoning_effort or "").strip()
+        max_steps = max(1, min(int(request_body.get("max_steps") or 8), 16))
+
+        if self.config.executor_command:
+            return self._run_via_executor_command(
+                {"goal": goal, "model": model, "reasoning_effort": reasoning, "max_steps": max_steps},
+                model=model,
+                reasoning_effort=reasoning,
+            )
+
+        from .worker import Worker
+
+        worker = Worker()
+        with self._active_proc_lock:
+            self._active_worker = worker
+        history: list[str] = []
+        steps_completed = 0
+        try:
+            for _ in range(max_steps):
+                if self._cancel_event.is_set():
+                    return {"ok": False, "summary": "Stopped by owner.", "steps_completed": steps_completed}
+
+                obs = worker.request({"op": "observe", "view": "elements"})
+                if obs.get("error"):
+                    obs = worker.request({"op": "observe"})
+                if obs.get("error"):
+                    return {
+                        "ok": False,
+                        "summary": f"Mac Kestrel could not observe iPhone: {obs.get('error')}",
+                        "steps_completed": steps_completed,
+                    }
+
+                frame_id = str(obs.get("frame") or "")
+                summary = self._format_kestrel_observation(obs)
+                planned = self.plan(
+                    {
+                        "goal": goal,
+                        "model": model,
+                        "reasoning_effort": reasoning,
+                        "observation_id": frame_id,
+                        "screen_summary": summary,
+                        "history": history,
+                    }
+                )
+                step = planned.get("step") or {}
+                op = str(step.get("op") or step.get("action") or "").lower().strip()
+                rationale = str(step.get("rationale") or step.get("summary") or op)
+
+                if self._cancel_event.is_set() or op == "stop":
+                    return {"ok": False, "summary": rationale or "Stopped.", "steps_completed": steps_completed}
+                if op in ("finish", "done"):
+                    return {"ok": True, "summary": rationale or "Completed.", "steps_completed": steps_completed}
+                if step.get("consequential"):
+                    return {
+                        "ok": False,
+                        "requires_approval": True,
+                        "summary": f"Paused before consequential action: {rationale}",
+                        "steps_completed": steps_completed,
+                    }
+
+                action_req = self._translate_step_to_worker_request(step, frame_id=frame_id)
+                if action_req is None:
+                    history.append(f"inspect ({rationale})")
+                    continue
+
+                res = worker.request(action_req)
+                if res.get("error"):
+                    history.append(f"{op} failed: {res.get('error')}")
+                    continue
+                steps_completed += 1
+                history.append(f"{op} {step.get('target') or step.get('text') or step.get('direction') or ''}".strip())
+
+            return {
+                "ok": True,
+                "summary": f"Completed {steps_completed} step(s) via {self.config.name}.",
+                "steps_completed": steps_completed,
+            }
+        finally:
+            with self._active_proc_lock:
+                if self._active_worker is worker:
+                    self._active_worker = None
+            try:
+                worker.shutdown()
+            except Exception:
+                pass
+
+    def _run_via_executor_command(
+        self,
+        req_obj: dict[str, Any],
+        *,
+        model: str,
+        reasoning_effort: str,
+    ) -> dict[str, Any]:
+        env = dict(os.environ)
+        if model:
+            env["KESTREL_HARNESS_MODEL"] = model
+        if reasoning_effort:
+            env["KESTREL_HARNESS_REASONING_EFFORT"] = reasoning_effort
+        proc = subprocess.Popen(
+            self.config.executor_command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        with self._active_proc_lock:
+            self._active_proc = proc
+        try:
+            stdout, stderr = proc.communicate(json.dumps(req_obj), timeout=150.0)
+        finally:
+            with self._active_proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+        if proc.returncode != 0:
+            raise RuntimeError(f"Executor command exited {proc.returncode}: {stderr.strip()[:240]}")
+        return _extract_first_json_object(stdout)
+
+    def _format_kestrel_observation(self, obs: dict[str, Any]) -> str:
+        size = obs.get("size") or [440, 956]
+        header = f"frame={obs.get('frame', '')} size={size[0]}x{size[1]}"
+        out_lines = [header]
+        elements = obs.get("elements")
+        if isinstance(elements, list) and elements:
+            for idx, el in enumerate(elements[:50], 1):
+                if isinstance(el, dict):
+                    role = el.get("role", "element")
+                    lbl = el.get("label") or el.get("title") or ""
+                    center = el.get("center") or el.get("point")
+                    if not center and isinstance(el.get("frame"), dict):
+                        f = el["frame"]
+                        center = [int(f.get("x", 0) + f.get("width", 0) / 2), int(f.get("y", 0) + f.get("height", 0) / 2)]
+                    pos = f" ({int(center[0])},{int(center[1])})" if isinstance(center, (list, tuple)) and len(center) >= 2 else ""
+                    out_lines.append(f'{idx}. {role} "{lbl}"{pos}')
+        else:
+            for idx, item in enumerate((obs.get("lines") or [])[:50], 1):
+                if isinstance(item, (list, tuple)) and len(item) >= 3:
+                    out_lines.append(f'{idx}. text "{item[0]}" ({int(item[1])},{int(item[2])})')
+        return "\n".join(out_lines)
+
+    def _translate_step_to_worker_request(self, step: dict[str, Any], *, frame_id: str) -> dict[str, Any] | None:
+        op = str(step.get("op") or step.get("action") or "").lower().strip()
+        target = str(step.get("target") or step.get("label") or step.get("bundle_id") or "").strip()
+        if op in ("launch", "open") and target:
+            if "." in target and " " not in target:
+                return {"op": "launch", "bundle": target}
+            return {"op": "launch", "app": target}
+        if op == "home":
+            return {"op": "control", "action": "home"}
+        if op == "tap":
+            x, y = step.get("x"), step.get("y")
+            if x is not None and y is not None and frame_id:
+                return {"op": "tap", "x": int(float(x)), "y": int(float(y)), "frame": frame_id}
+            if target:
+                return {"op": "tap", "label": target}
+        if op == "type":
+            text = str(step.get("text") or "")
+            req: dict[str, Any] = {"op": "type", "text": text}
+            if target:
+                req["label"] = target
+            return req
+        if op in ("swipe", "scroll"):
+            direction = str(step.get("direction") or "up").lower()
+            if direction not in ("up", "down", "left", "right"):
+                direction = "up"
+            return {"op": "swipe", "direction": direction}
+        return None
 
     def _fetch_upstream_models(self) -> list[dict[str, Any]]:
         base = self.config.upstream_url.rstrip("/")
@@ -375,6 +559,13 @@ class HarnessBridgeServer:
                     return
                 if path == "/v1/harness/stop":
                     self._send_json(200, runtime.stop())
+                    return
+                if path == "/v1/harness/run":
+                    try:
+                        res = runtime.run_goal(body)
+                        self._send_json(200, res)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
                     return
                 if path == "/v1/harness/plan":
                     try:

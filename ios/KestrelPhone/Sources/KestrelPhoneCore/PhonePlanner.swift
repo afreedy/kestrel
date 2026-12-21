@@ -376,8 +376,30 @@ public actor PhoneTaskOrchestrator {
         approvedStep: PhonePlanStep?,
         onProgress: @Sendable (String) async -> Void
     ) async -> OrchestratorOutcome {
-        guard await runner.healthCheck() else {
-            return .failed("Local on-phone runner (127.0.0.1:8200) is offline. Start the runner to execute cross-app actions.")
+        let localRunnerUp = await runner.healthCheck()
+        if !localRunnerUp {
+            if let profile, profile.kind == .kestrelBridge, !profile.baseURL.isEmpty {
+                isRunning = true
+                defer { isRunning = false }
+                let effortSuffix = profile.selectedReasoningEffort.isEmpty ? "" : " · \(profile.selectedReasoningEffort)"
+                await onProgress("Running via \(profile.name) (\(profile.selectedModel)\(effortSuffix))...")
+                do {
+                    let result = try await harnessClient.runRemoteGoal(profile: profile, token: token, goal: goal)
+                    completedStepLabels = result.stepsCompleted > 0 ? Array(repeating: "step", count: result.stepsCompleted) : []
+                    if result.ok {
+                        return recordCompletion(
+                            goal: goal,
+                            summary: result.summary,
+                            macConnected: true,
+                            offline: false
+                        )
+                    }
+                    return .failed(result.summary)
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
+            }
+            return .failed("Local on-phone runner (127.0.0.1:8200) is offline. Link a Kestrel Harness Bridge or start the on-phone runner.")
         }
 
         isRunning = true
