@@ -6,6 +6,14 @@ options:
   bundleIdPrefix: com.example.kestrel
   deploymentTarget:
     iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+    GENERATE_INFOPLIST_FILE: YES
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0"
+    KESTREL_BUNDLE_PREFIX: com.example.kestrel
 packages:
   KestrelPhone:
     path: KestrelPhone
@@ -25,6 +33,11 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(KESTREL_BUNDLE_PREFIX).phone
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_CFBundleDisplayName: Kestrel
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSSupportsLiveActivities: YES
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "Used only while push-to-talk voice control is active."
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Used to transcribe your voice commands for Kestrel."
@@ -34,9 +47,22 @@ targets:
     sources:
       - path: KestrelPhone/Widgets
       - path: KestrelPhone/Shared
+    dependencies:
+      - package: KestrelPhone
+        product: KestrelPhoneCore
+    info:
+      path: KestrelPhone/Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: Kestrel Widgets
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(KESTREL_BUNDLE_PREFIX).phone.widgets
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
   KestrelRunnerUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -49,3 +75,14 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(KESTREL_BUNDLE_PREFIX).runner.uitests
+        TARGETED_DEVICE_FAMILY: "1"
+        TEST_TARGET_NAME: KestrelPhoneApp
+schemes:
+  KestrelPhoneApp:
+    build:
+      targets:
+        KestrelPhoneApp: all
+        KestrelRunnerUITests: [test]
+    test:
+      targets:
+        - KestrelRunnerUITests

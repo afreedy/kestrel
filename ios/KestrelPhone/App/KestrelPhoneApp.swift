@@ -34,6 +34,7 @@ struct KestrelPhoneCompanionView: View {
             VStack(spacing: KestrelTokens.space4) {
                 // Brand + status strip
                 HStack(alignment: .center, spacing: KestrelTokens.space3) {
+                    KestrelLogoMark(size: 38, showTile: true)
                     VStack(alignment: .leading, spacing: KestrelTokens.space1) {
                         Text("Kestrel")
                             .font(.system(size: KestrelTokens.textXl, weight: .regular, design: .serif))
@@ -206,6 +207,15 @@ struct KestrelPhoneCompanionView: View {
             .padding(KestrelTokens.space4)
             .background(Color(hex: palette.canvasHex).ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+}
+
+@main
+struct KestrelPhoneApp: App {
+    var body: some Scene {
+        WindowGroup {
+            KestrelPhoneCompanionView()
         }
     }
 }

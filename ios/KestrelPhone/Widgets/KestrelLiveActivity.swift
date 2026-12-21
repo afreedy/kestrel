@@ -20,6 +20,7 @@ struct KestrelLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: KestrelActivityAttributes.self) { context in
             HStack(spacing: KestrelTokens.space3) {
+                KestrelLogoMark(size: 32, showTile: true)
                 VStack(alignment: .leading, spacing: KestrelTokens.space1) {
                     Text(context.attributes.taskTitle)
                         .font(.system(size: KestrelTokens.textMd, weight: .regular, design: .serif))
@@ -64,18 +65,28 @@ struct KestrelLiveActivityWidget: Widget {
                         .lineLimit(2)
                 }
             } compactLeading: {
-                Image(systemName: context.state.listening ? "mic.fill" : "bird")
-                    .foregroundStyle(Color(hex: context.state.listening ? p.dangerHex : p.creamHex))
+                if context.state.listening {
+                    Image(systemName: "mic.fill")
+                        .foregroundStyle(Color(hex: p.dangerHex))
+                } else {
+                    KestrelLogoMark(size: 16, showTile: true)
+                }
             } compactTrailing: {
                 Text(context.state.phase.uppercased())
                     .font(.system(size: KestrelTokens.textMicro, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color(hex: p.textHex))
             } minimal: {
-                Image(systemName: "bird")
-                    .foregroundStyle(Color(hex: p.creamHex))
+                KestrelLogoMark(size: 16, showTile: true)
             }
             .keylineTint(Color(hex: p.skyHex))
         }
+    }
+}
+
+@main
+struct KestrelWidgetsBundle: WidgetBundle {
+    var body: some Widget {
+        KestrelLiveActivityWidget()
     }
 }
 #endif

@@ -39,8 +39,8 @@ public extension Notification.Name {
 
 /// Always-available Stop button inside Live Activity and Dynamic Island (Item 38).
 public struct StopKestrelLiveActivityIntent: LiveActivityIntent {
-    public static var title: LocalizedStringResource = "Stop Kestrel"
-    public static var isDiscoverable: Bool = false
+    public static let title: LocalizedStringResource = "Stop Kestrel"
+    public static let isDiscoverable: Bool = false
 
     public init() {}
 
