@@ -320,12 +320,60 @@ async def _check_wifi(udid: str | None) -> CheckResult:
         return CheckResult("wifi_tunnel", "fail", f"Wi-Fi check failed: {exc}")
 
 
+async def _check_remote_ax(udid: str | None, active_transport: str | None) -> CheckResult:
+    if not udid or active_transport not in ("usb", "wifi"):
+        return CheckResult("remote_ax", "skip", "Skipped direct AX probe (no active device tunnel).")
+    from pymobiledevice3.remote.core_device.device_info import DeviceInfoService, select_display
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+    from .ax_remote import probe_remote_ax
+    from .wireless import paired_wifi
+
+    try:
+        with device_lock():
+            if active_transport == "usb":
+                cm = UserspaceRsdTunnel(serial=udid, autopair=False, remotepairing_fallback=False)
+            else:
+                cm = paired_wifi(udid)
+            async with asyncio.timeout(10), cm as rsd:
+                geom = None
+                try:
+                    async with DeviceInfoService(rsd) as info:
+                        geom = ScreenGeometry.from_display_info(select_display(await info.get_display_info()))
+                except Exception:
+                    geom = None
+                probe = await probe_remote_ax(rsd, transport=active_transport, geometry=geom, timeout=4.5)
+    except BlockingIOError:
+        return CheckResult("remote_ax", "warn", "Skipped direct AX probe because device lock is held.")
+    except Exception as exc:
+        return CheckResult(
+            "remote_ax",
+            "warn",
+            f"Direct AX probe could not open tunnel: {type(exc).__name__}",
+            details={"status": "error", "transport": active_transport},
+        )
+
+    if probe.status == "available":
+        return CheckResult(
+            "remote_ax",
+            "pass",
+            f"Direct remoteAXService available over {active_transport} ({round(probe.latency_ms)} ms, API v{probe.device_api_version}).",
+            details=probe.to_dict(),
+        )
+    return CheckResult(
+        "remote_ax",
+        "warn",
+        f"Direct remoteAXService {probe.status} over {active_transport}; Vision + Mirror remains available.",
+        details=probe.to_dict(),
+    )
+
+
 async def run_doctor(
     *,
     offline: bool = False,
     transport: str = "auto",
     usb_probe: Callable | None = None,
     wifi_probe: Callable | None = None,
+    ax_probe: Callable | None = None,
 ) -> dict:
     """Run all Kestrel diagnostics and return a structured report."""
     checks: list[CheckResult] = [
@@ -341,14 +389,25 @@ async def run_doctor(
         checks.append(CheckResult("usb_device", "skip", "Skipped in --offline mode."))
         checks.append(CheckResult("coredevice_tunnel", "skip", "Skipped in --offline mode."))
         checks.append(CheckResult("wifi_tunnel", "skip", "Skipped in --offline mode."))
+        checks.append(CheckResult("remote_ax", "skip", "Skipped in --offline mode."))
     else:
+        active_transport: str | None = None
         if transport in ("auto", "usb"):
             usb_fn = usb_probe or _check_usb_and_tunnel
             usb_res, tunnel_res = await usb_fn(udid)
             checks.extend([usb_res, tunnel_res])
+            if tunnel_res.status == "pass":
+                active_transport = "usb"
         if transport in ("auto", "wifi"):
             wifi_fn = wifi_probe or _check_wifi
-            checks.append(await wifi_fn(udid))
+            wifi_res = await wifi_fn(udid)
+            checks.append(wifi_res)
+            if active_transport is None and wifi_res.status == "pass":
+                active_transport = "wifi"
+        if ax_probe is not None:
+            checks.append(await ax_probe(udid, active_transport))
+        elif usb_probe is None and wifi_probe is None:
+            checks.append(await _check_remote_ax(udid, active_transport))
 
     failed = [c for c in checks if c.status == "fail"]
     warned = [c for c in checks if c.status == "warn"]
