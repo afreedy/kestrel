@@ -37,7 +37,7 @@ public extension Notification.Name {
     static let kestrelPhoneStopRequested = Notification.Name("kestrel.phone.stopRequested")
 }
 
-/// Always-available Stop button inside Live Activity and Dynamic Island (Item 38).
+/// Always-available Stop button inside Live Activity and Dynamic Island.
 public struct StopKestrelLiveActivityIntent: LiveActivityIntent {
     public static let title: LocalizedStringResource = "Stop Kestrel"
     public static let isDiscoverable: Bool = false
@@ -45,7 +45,18 @@ public struct StopKestrelLiveActivityIntent: LiveActivityIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult {
+        KestrelDarwinStop.post()
         NotificationCenter.default.post(name: .kestrelPhoneStopRequested, object: nil)
+        let finalState = KestrelActivityAttributes.ContentState(
+            phase: "STOP",
+            currentStep: "Stopped from Dynamic Island",
+            controlOwner: "manual",
+            macRequired: false,
+            listening: false
+        )
+        for activity in Activity<KestrelActivityAttributes>.activities {
+            await activity.end(ActivityContent(state: finalState, staleDate: nil), dismissalPolicy: .immediate)
+        }
         return .result()
     }
 }
