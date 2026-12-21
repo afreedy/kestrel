@@ -84,7 +84,10 @@ class Worker:
             _stop_proc(spare)
 
     def request(self, args: dict) -> dict:
-        read = args.get("op") == "observe" and not args.get("changed") and "frame" not in args
+        read = "frame" not in args and (
+            (args.get("op") == "observe" and not args.get("changed"))
+            or (args.get("op") == "batch" and args.get("steps") == [{"op": "observe"}])
+        )
         if read and self.proc and args.get("capture") and self.mode != args["capture"]:
             self.close()
         if self.proc and self.proc.poll() is not None:

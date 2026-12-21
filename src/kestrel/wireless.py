@@ -86,8 +86,7 @@ class FastHevcTranscoder:
             self._inq.put_nowait((self.last_input_ns, annexb))
             self.peak_queue = max(self.peak_queue, self._inq.qsize())
         except queue.Full:
-            # Never drop arbitrary dependent HEVC frames. End the stream and
-            # let the existing read-only recovery reopen from a clean keyframe.
+            # Never drop arbitrary dependent HEVC frames. Rebuild at the next keyframe.
             self._stop.set()
             if self._on_decode_error:
                 self._on_decode_error()
@@ -425,7 +424,12 @@ class Mirror(VncStreamServer):
                 now = time.monotonic()
                 decoder = getattr(self, "_transcoder", None)
                 if isinstance(decoder, FastHevcTranscoder) and decoder._stop.is_set():
-                    raise ConnectionError("Mirror decoder stopped")
+                    self.pending.clear()
+                    self._keyframe_required = True
+                    self._idr_observed = False
+                    if not self._refresh_pending:
+                        self.keyframe_requests += 1
+                        self._fire_decoder_refresh(self._loop.time(), reason="decoder-stopped")
                 holding_static = self._static_alive(now, last_frame, last_frame_seq)
                 if holding_static:
                     delay = self.STATIC_REFRESH_S
