@@ -53,6 +53,7 @@ def build_pairing_uri(
     kind: str = "kestrel_bridge",
     token: str | None = None,
     model: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> str:
     params: list[tuple[str, str]] = [
         ("name", name),
@@ -61,6 +62,8 @@ def build_pairing_uri(
     ]
     if model:
         params.append(("model", model))
+    if reasoning_effort:
+        params.append(("reasoning", reasoning_effort))
     if token:
         params.append(("token", token))
     return "kestrel://link?" + urllib.parse.urlencode(params)
@@ -102,6 +105,7 @@ class HarnessBridgeConfig:
     planner_command: list[str] = field(default_factory=list)
     models: list[dict[str, Any]] = field(default_factory=list)
     default_model: str = ""
+    default_reasoning_effort: str = ""
     advertise_bonjour: bool = True
 
 
@@ -155,6 +159,7 @@ class HarnessBridgeRuntime:
             "protocol_version": HARNESS_BRIDGE_VERSION,
             "upstream_kind": self.config.upstream_kind,
             "default_model": self.config.default_model or (models[0]["id"] if models else ""),
+            "default_reasoning_effort": self.config.default_reasoning_effort,
             "models": models,
             "requires_auth": bool(self.config.token),
         }
@@ -165,6 +170,7 @@ class HarnessBridgeRuntime:
         if not goal:
             raise ValueError("Missing 'goal'")
         model = str(request_body.get("model") or self.config.default_model or "").strip()
+        reasoning = str(request_body.get("reasoning_effort") or self.config.default_reasoning_effort or "").strip()
         if not model:
             models = self.list_models()
             if models:
@@ -173,15 +179,18 @@ class HarnessBridgeRuntime:
             raise ValueError("Missing 'model'")
 
         if self.config.upstream_kind == "command":
-            step = self._plan_via_command(request_body, model=model)
+            step = self._plan_via_command(request_body, model=model, reasoning_effort=reasoning)
         elif self.config.upstream_kind == "anthropic_compatible":
-            step = self._plan_via_anthropic(request_body, model=model)
+            step = self._plan_via_anthropic(request_body, model=model, reasoning_effort=reasoning)
         else:
-            step = self._plan_via_openai(request_body, model=model)
+            step = self._plan_via_openai(request_body, model=model, reasoning_effort=reasoning)
 
         if self._cancel_event.is_set():
             return {"step": {"op": "stop", "rationale": "Cancelled by stop request"}}
-        return {"step": step, "model": model}
+        out: dict[str, Any] = {"step": step, "model": model}
+        if reasoning:
+            out["reasoning_effort"] = reasoning
+        return out
 
     def _fetch_upstream_models(self) -> list[dict[str, Any]]:
         base = self.config.upstream_url.rstrip("/")
@@ -219,7 +228,7 @@ class HarnessBridgeRuntime:
         summary = str(req.get("screen_summary") or "")
         return f"Goal: {goal}\nCompleted steps: {hist_str}\nCurrent screen:\n{summary}"
 
-    def _plan_via_openai(self, req_obj: dict[str, Any], *, model: str) -> dict[str, Any]:
+    def _plan_via_openai(self, req_obj: dict[str, Any], *, model: str, reasoning_effort: str = "") -> dict[str, Any]:
         if not self.config.upstream_url:
             raise RuntimeError("upstream_url is not configured for openai_compatible bridge")
         base = self.config.upstream_url.rstrip("/")
@@ -227,7 +236,7 @@ class HarnessBridgeRuntime:
         headers = {"Content-Type": "application/json"}
         if self.config.upstream_api_key:
             headers["Authorization"] = f"Bearer {self.config.upstream_api_key}"
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "temperature": 0.1,
             "messages": [
@@ -235,13 +244,15 @@ class HarnessBridgeRuntime:
                 {"role": "user", "content": self._format_user_prompt(req_obj)},
             ],
         }
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=30.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         content = data["choices"][0]["message"]["content"]
         return _extract_first_json_object(content)
 
-    def _plan_via_anthropic(self, req_obj: dict[str, Any], *, model: str) -> dict[str, Any]:
+    def _plan_via_anthropic(self, req_obj: dict[str, Any], *, model: str, reasoning_effort: str = "") -> dict[str, Any]:
         if not self.config.upstream_url:
             raise RuntimeError("upstream_url is not configured for anthropic_compatible bridge")
         base = self.config.upstream_url.rstrip("/")
@@ -249,12 +260,14 @@ class HarnessBridgeRuntime:
         headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
         if self.config.upstream_api_key:
             headers["x-api-key"] = self.config.upstream_api_key
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "max_tokens": 512,
             "system": SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": self._format_user_prompt(req_obj)}],
         }
+        if reasoning_effort:
+            payload["output_config"] = {"effort": reasoning_effort}
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=30.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -262,12 +275,14 @@ class HarnessBridgeRuntime:
         text = next((b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"), "")
         return _extract_first_json_object(text)
 
-    def _plan_via_command(self, req_obj: dict[str, Any], *, model: str) -> dict[str, Any]:
+    def _plan_via_command(self, req_obj: dict[str, Any], *, model: str, reasoning_effort: str = "") -> dict[str, Any]:
         if not self.config.planner_command:
             raise RuntimeError("planner_command is required when upstream_kind='command'")
         env = dict(os.environ)
         if model:
             env["KESTREL_HARNESS_MODEL"] = model
+        if reasoning_effort:
+            env["KESTREL_HARNESS_REASONING_EFFORT"] = reasoning_effort
         proc = subprocess.Popen(
             self.config.planner_command,
             stdin=subprocess.PIPE,
@@ -315,6 +330,7 @@ class HarnessBridgeServer:
             kind="kestrel_bridge",
             token=self.config.token,
             model=self.config.default_model or None,
+            reasoning_effort=self.config.default_reasoning_effort or None,
         )
 
     def start_background(self) -> None:

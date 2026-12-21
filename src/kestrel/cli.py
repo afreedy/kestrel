@@ -136,6 +136,7 @@ def _cmd_ios_setup(args: argparse.Namespace) -> int:
         harness_url=args.harness_url,
         harness_token=token or None,
         harness_model=args.harness_model,
+        harness_reasoning=args.harness_reasoning,
         dry_run=args.dry_run,
     )
     if args.json:
@@ -156,11 +157,19 @@ def _cmd_harness_bridge(args: argparse.Namespace) -> int:
         item = raw_item.strip()
         if not item:
             continue
+        efforts: list[str] = []
+        if "@" in item:
+            item, raw_efforts = item.split("@", 1)
+            efforts = [e.strip() for e in raw_efforts.split("|") if e.strip()]
+        entry: dict[str, object]
         if ":" in item:
             prov, name = item.split(":", 1)
-            models.append({"id": item, "display_name": name.strip() or item, "provider": prov.strip()})
+            entry = {"id": item, "display_name": name.strip() or item, "provider": prov.strip()}
         else:
-            models.append({"id": item, "display_name": item})
+            entry = {"id": item, "display_name": item}
+        if efforts:
+            entry["reasoning_efforts"] = efforts
+        models.append(entry)
     api_key = os.environ.get(args.upstream_key_env, "") if args.upstream_key_env else ""
     cfg = HarnessBridgeConfig(
         name=args.name,
@@ -172,7 +181,8 @@ def _cmd_harness_bridge(args: argparse.Namespace) -> int:
         upstream_api_key=api_key,
         planner_command=shlex.split(args.planner_cmd) if args.planner_cmd else [],
         models=models,
-        default_model=args.default_model or (models[0]["id"] if models else ""),
+        default_model=args.default_model or (str(models[0]["id"]) if models else ""),
+        default_reasoning_effort=args.default_reasoning or "",
         advertise_bonjour=not args.no_bonjour,
     )
     server = HarnessBridgeServer(cfg)
@@ -319,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ios.add_argument("--harness-token", help="Optional harness auth token or API key to pass via pairing link.")
     p_ios.add_argument("--harness-token-env", help="Read harness auth token from this environment variable.")
     p_ios.add_argument("--harness-model", help="Optional initial model ID to select on the iPhone app.")
+    p_ios.add_argument("--harness-reasoning", help="Optional initial reasoning effort level (e.g. low, medium, high).")
     p_ios.add_argument("--json", action="store_true", help="Output JSON.")
     p_ios.set_defaults(func=_cmd_ios_setup)
 
@@ -331,8 +342,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bridge.add_argument("--upstream-url", help="Upstream base URL for openai_compatible or anthropic_compatible harnesses.")
     p_bridge.add_argument("--upstream-key-env", help="Environment variable holding upstream API key.")
     p_bridge.add_argument("--planner-cmd", help="Shell command for upstream-kind=command (reads plan JSON on stdin, outputs step JSON on stdout).")
-    p_bridge.add_argument("--models", help="Comma-separated model IDs to advertise (auto-discovered from /v1/models when omitted).")
+    p_bridge.add_argument("--models", help="Comma-separated model IDs (optionally provider:model@low|medium|high).")
     p_bridge.add_argument("--default-model", help="Default model ID.")
+    p_bridge.add_argument("--default-reasoning", help="Default reasoning effort level.")
     p_bridge.add_argument("--no-bonjour", action="store_true", help="Disable local Wi-Fi Bonjour advertisement.")
     p_bridge.add_argument("--once", action="store_true", help="Start, print pairing info, and exit immediately (useful for checks).")
     p_bridge.add_argument("--json", action="store_true", help="Output JSON.")

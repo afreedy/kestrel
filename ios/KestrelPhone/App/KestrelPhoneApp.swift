@@ -29,6 +29,10 @@ struct KestrelPhoneCompanionView: View {
     private var subtitleText: String {
         if let profile = store.activeProfile {
             let model = profile.selectedModel.isEmpty ? "PICK MODEL" : profile.selectedModel
+            let effort = profile.selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !effort.isEmpty {
+                return "\(profile.name.uppercased()) · \(model) · \(effort.uppercased())"
+            }
             return "\(profile.name.uppercased()) · \(model)"
         }
         return store.runnerOnline ? "ON-PHONE RUNNER LIVE · OFFLINE FAST-PATH" : "ON-PHONE COMPANION"

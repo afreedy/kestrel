@@ -20,6 +20,7 @@ struct KestrelOnboardingSheet: View {
     @State private var manualToken = ""
     @State private var selectedProvider = "all"
     @State private var manualModel = ""
+    @State private var selectedReasoning = "default"
     @State private var disclosureAccepted = true
 
     private var availableProviders: [String] {
@@ -42,6 +43,15 @@ struct KestrelOnboardingSheet: View {
         return store.discoveredModels.filter {
             ($0.provider ?? "").caseInsensitiveCompare(selectedProvider) == .orderedSame
         }
+    }
+
+    private var availableReasoningEfforts: [String] {
+        if let match = store.discoveredModels.first(where: { $0.id == manualModel }),
+           !match.reasoningEfforts.isEmpty
+        {
+            return ["default"] + match.reasoningEfforts
+        }
+        return ["default", "low", "medium", "high", "xhigh", "max"]
     }
 
     @State private var runnerTokenInput = ""
@@ -210,7 +220,19 @@ struct KestrelOnboardingSheet: View {
                         }
                         .onChange(of: manualModel) { _, newVal in
                             store.selectModel(newVal)
+                            if !availableReasoningEfforts.contains(selectedReasoning) {
+                                selectedReasoning = "default"
+                                store.selectReasoningEffort("")
+                            }
                         }
+                    }
+                    Picker("Reasoning", selection: $selectedReasoning) {
+                        ForEach(availableReasoningEfforts, id: \.self) { level in
+                            Text(level == "default" ? "Default" : level.uppercased()).tag(level)
+                        }
+                    }
+                    .onChange(of: selectedReasoning) { _, newVal in
+                        store.selectReasoningEffort(newVal)
                     }
                     TextField("Custom model ID (any model from harness)", text: $manualModel)
                         .textInputAutocapitalization(.never)
@@ -345,6 +367,7 @@ struct KestrelOnboardingSheet: View {
             manualKind = active.kind
             manualURL = active.baseURL
             manualModel = active.selectedModel
+            selectedReasoning = active.selectedReasoningEffort.isEmpty ? "default" : active.selectedReasoningEffort
             disclosureAccepted = active.disclosureAccepted
             manualToken = ""
         }

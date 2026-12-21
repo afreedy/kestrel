@@ -161,6 +161,9 @@ final class KestrelPhoneStore: ObservableObject {
             if let model = payload.model, !model.isEmpty {
                 profiles[idx].selectedModel = model
             }
+            if let effort = payload.reasoningEffort, !effort.isEmpty {
+                profiles[idx].selectedReasoningEffort = effort
+            }
             profiles[idx].disclosureAccepted = true
             profileId = profiles[idx].id
         } else {
@@ -169,6 +172,7 @@ final class KestrelPhoneStore: ObservableObject {
                 kind: payload.kind,
                 baseURL: payload.baseURL,
                 selectedModel: payload.model ?? "",
+                selectedReasoningEffort: payload.reasoningEffort ?? "",
                 disclosureAccepted: true
             )
             profiles.insert(profile, at: 0)
@@ -252,6 +256,13 @@ final class KestrelPhoneStore: ObservableObject {
     func selectModel(_ modelId: String) {
         guard let idx = profiles.firstIndex(where: { $0.id == activeProfileId }) else { return }
         profiles[idx].selectedModel = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        persistProfiles()
+    }
+
+    func selectReasoningEffort(_ effort: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == activeProfileId }) else { return }
+        let cleaned = effort.trimmingCharacters(in: .whitespacesAndNewlines)
+        profiles[idx].selectedReasoningEffort = cleaned == "default" ? "" : cleaned
         persistProfiles()
     }
 

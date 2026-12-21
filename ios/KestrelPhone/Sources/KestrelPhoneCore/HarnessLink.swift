@@ -42,12 +42,20 @@ public struct HarnessModelInfo: Codable, Sendable, Equatable, Identifiable {
     public let displayName: String
     public let provider: String?
     public let supportsVision: Bool
+    public let reasoningEfforts: [String]
 
-    public init(id: String, displayName: String? = nil, provider: String? = nil, supportsVision: Bool = false) {
+    public init(
+        id: String,
+        displayName: String? = nil,
+        provider: String? = nil,
+        supportsVision: Bool = false,
+        reasoningEfforts: [String] = []
+    ) {
         self.id = id
         self.displayName = displayName ?? id
         self.provider = provider
         self.supportsVision = supportsVision
+        self.reasoningEfforts = reasoningEfforts
     }
 }
 
@@ -58,6 +66,7 @@ public struct HarnessProfile: Codable, Sendable, Equatable, Identifiable {
     public var kind: HarnessKind
     public var baseURL: String
     public var selectedModel: String
+    public var selectedReasoningEffort: String
     public var disclosureAccepted: Bool
 
     public init(
@@ -66,6 +75,7 @@ public struct HarnessProfile: Codable, Sendable, Equatable, Identifiable {
         kind: HarnessKind,
         baseURL: String,
         selectedModel: String = "",
+        selectedReasoningEffort: String = "",
         disclosureAccepted: Bool = false
     ) {
         self.id = id
@@ -73,7 +83,23 @@ public struct HarnessProfile: Codable, Sendable, Equatable, Identifiable {
         self.kind = kind
         self.baseURL = Self.normalizeBaseURL(baseURL)
         self.selectedModel = selectedModel
+        self.selectedReasoningEffort = selectedReasoningEffort
         self.disclosureAccepted = disclosureAccepted
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, baseURL, selectedModel, selectedReasoningEffort, disclosureAccepted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(HarnessKind.self, forKey: .kind)
+        baseURL = Self.normalizeBaseURL(try c.decode(String.self, forKey: .baseURL))
+        selectedModel = try c.decodeIfPresent(String.self, forKey: .selectedModel) ?? ""
+        selectedReasoningEffort = try c.decodeIfPresent(String.self, forKey: .selectedReasoningEffort) ?? ""
+        disclosureAccepted = try c.decodeIfPresent(Bool.self, forKey: .disclosureAccepted) ?? false
     }
 
     public static func normalizeBaseURL(_ raw: String) -> String {
@@ -91,13 +117,22 @@ public struct HarnessPairingPayload: Sendable, Equatable {
     public let baseURL: String
     public let token: String?
     public let model: String?
+    public let reasoningEffort: String?
 
-    public init(name: String, kind: HarnessKind, baseURL: String, token: String? = nil, model: String? = nil) {
+    public init(
+        name: String,
+        kind: HarnessKind,
+        baseURL: String,
+        token: String? = nil,
+        model: String? = nil,
+        reasoningEffort: String? = nil
+    ) {
         self.name = name
         self.kind = kind
         self.baseURL = HarnessProfile.normalizeBaseURL(baseURL)
         self.token = token
         self.model = model
+        self.reasoningEffort = reasoningEffort
     }
 
     /// Parses either a `kestrel://link?...` URI or a pasted JSON pairing object.
@@ -124,7 +159,15 @@ public struct HarnessPairingPayload: Sendable, Equatable {
             let name = map["name"] ?? defaultName(for: kind, url: rawUrl)
             let token = map["token"] ?? map["api_key"] ?? map["key"]
             let model = map["model"]
-            return HarnessPairingPayload(name: name, kind: kind, baseURL: rawUrl, token: token, model: model)
+            let reasoning = map["reasoning"] ?? map["reasoning_effort"] ?? map["effort"]
+            return HarnessPairingPayload(
+                name: name,
+                kind: kind,
+                baseURL: rawUrl,
+                token: token,
+                model: model,
+                reasoningEffort: reasoning
+            )
         }
         return nil
     }
@@ -140,6 +183,9 @@ public struct HarnessPairingPayload: Sendable, Equatable {
         ]
         if let model, !model.isEmpty {
             items.append(URLQueryItem(name: "model", value: model))
+        }
+        if let reasoningEffort, !reasoningEffort.isEmpty {
+            items.append(URLQueryItem(name: "reasoning", value: reasoningEffort))
         }
         if let token, !token.isEmpty {
             items.append(URLQueryItem(name: "token", value: token))
@@ -159,7 +205,8 @@ public struct HarnessPairingPayload: Sendable, Equatable {
         let name = (obj["name"] as? String) ?? defaultName(for: kind, url: url)
         let token = (obj["token"] as? String) ?? (obj["api_key"] as? String)
         let model = obj["model"] as? String
-        return HarnessPairingPayload(name: name, kind: kind, baseURL: url, token: token, model: model)
+        let reasoning = (obj["reasoning"] as? String) ?? (obj["reasoning_effort"] as? String) ?? (obj["effort"] as? String)
+        return HarnessPairingPayload(name: name, kind: kind, baseURL: url, token: token, model: model, reasoningEffort: reasoning)
     }
 
     private static func defaultName(for kind: HarnessKind, url: String) -> String {
@@ -330,8 +377,10 @@ public struct HarnessClient: Sendable {
         """
         let userPrompt = "Goal: \(goal)\nCompleted steps: \(historyText)\nCurrent screen:\n\(summary)"
 
+        let effort = profile.selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let endpoint: String
-        let bodyObj: [String: Any]
+        var bodyObj: [String: Any]
 
         switch profile.kind {
         case .kestrelBridge:
@@ -360,6 +409,9 @@ public struct HarnessClient: Sendable {
                 "elements": elemList,
                 "history": Array(completedSteps.suffix(12)),
             ].compactMapValues { ($0 is NSNull) ? nil : $0 }
+            if !effort.isEmpty && effort != "default" {
+                bodyObj["reasoning_effort"] = effort
+            }
 
         case .openAICompatible:
             endpoint = base.hasSuffix("/v1") ? "\(base)/chat/completions" : "\(base)/v1/chat/completions"
@@ -371,6 +423,9 @@ public struct HarnessClient: Sendable {
                     ["role": "user", "content": userPrompt],
                 ],
             ]
+            if !effort.isEmpty && effort != "default" {
+                bodyObj["reasoning_effort"] = effort
+            }
 
         case .anthropicCompatible:
             endpoint = base.hasSuffix("/v1") ? "\(base)/messages" : "\(base)/v1/messages"
@@ -382,6 +437,9 @@ public struct HarnessClient: Sendable {
                     ["role": "user", "content": userPrompt],
                 ],
             ]
+            if !effort.isEmpty && effort != "default" {
+                bodyObj["output_config"] = ["effort": effort]
+            }
         }
 
         guard let url = URL(string: endpoint) else {
@@ -438,7 +496,19 @@ public struct HarnessClient: Sendable {
                 let label = (item["display_name"] as? String) ?? (item["label"] as? String) ?? (item["name"] as? String) ?? id
                 let provider = (item["provider"] as? String) ?? (item["owned_by"] as? String)
                 let vision = (item["supports_vision"] as? Bool) ?? false
-                models.append(HarnessModelInfo(id: id, displayName: label, provider: provider, supportsVision: vision))
+                var efforts: [String] = []
+                if let strArr = (item["reasoning_efforts"] as? [String]) ?? (item["supported_reasoning_efforts"] as? [String]) {
+                    efforts = strArr.filter { !$0.isEmpty }
+                } else if let objArr = (item["supportedReasoningEfforts"] as? [[String: Any]]) ?? (item["reasoning_efforts"] as? [[String: Any]]) {
+                    efforts = objArr.compactMap { ($0["reasoningEffort"] as? String) ?? ($0["id"] as? String) }.filter { !$0.isEmpty }
+                }
+                models.append(HarnessModelInfo(
+                    id: id,
+                    displayName: label,
+                    provider: provider,
+                    supportsVision: vision,
+                    reasoningEfforts: efforts
+                ))
             }
         } else if let strList = obj["models"] as? [String] {
             models = strList.filter { !$0.isEmpty }.map { HarnessModelInfo(id: $0) }

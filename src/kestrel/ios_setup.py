@@ -216,6 +216,7 @@ def build_and_install_ios_app(
     harness_url: str | None = None,
     harness_token: str | None = None,
     harness_model: str | None = None,
+    harness_reasoning: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Build, sign, install KestrelPhoneApp onto the connected iPhone, and optionally auto-link a harness."""
@@ -234,6 +235,7 @@ def build_and_install_ios_app(
             kind=harness_kind,
             token=harness_token,
             model=harness_model,
+            reasoning_effort=harness_reasoning,
         )
 
     if dry_run:

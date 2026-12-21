@@ -149,22 +149,24 @@ actor MockHarnessTransport: HarnessHTTPTransport {
         kind: .kestrelBridge,
         baseURL: "http://192.168.1.10:8787/",
         token: "tok_abc123",
-        model: "any-custom-model"
+        model: "any-custom-model",
+        reasoningEffort: "high"
     )
     let uri = payload.toURI()
     let parsed = HarnessPairingPayload.parse(uri)
     #expect(parsed == payload)
 
-    // Discover models from Kestrel Harness Bridge
-    let bridgeJSON = Data(#"{"harness_name":"Local Bridge","protocol_version":"1.0","models":[{"id":"model-a","display_name":"Model A","supports_vision":true},{"id":"model-b","display_name":"Model B"}]}"#.utf8)
+    // Discover models from Kestrel Harness Bridge (including per-model reasoning efforts)
+    let bridgeJSON = Data(#"{"harness_name":"Local Bridge","protocol_version":"1.0","models":[{"id":"model-a","display_name":"Model A","supports_vision":true,"reasoning_efforts":["low","medium","high"]},{"id":"model-b","display_name":"Model B"}]}"#.utf8)
     let openAIJSON = Data(#"{"data":[{"id":"gpt-custom","owned_by":"proxy"},{"id":"llama-local","owned_by":"ollama"}]}"#.utf8)
     let transport = MockHarnessTransport(responses: [(bridgeJSON, 200), (openAIJSON, 200)])
     let client = HarnessClient(transport: transport)
 
-    let bridgeProfile = HarnessProfile(name: "Bridge", kind: .kestrelBridge, baseURL: "http://127.0.0.1:8787", selectedModel: "model-a", disclosureAccepted: true)
+    let bridgeProfile = HarnessProfile(name: "Bridge", kind: .kestrelBridge, baseURL: "http://127.0.0.1:8787", selectedModel: "model-a", selectedReasoningEffort: "high", disclosureAccepted: true)
     let disc1 = try await client.discoverModels(profile: bridgeProfile, token: "tok_abc123")
     #expect(disc1.harnessName == "Local Bridge")
     #expect(disc1.models.map(\.id) == ["model-a", "model-b"])
+    #expect(disc1.models.first?.reasoningEfforts == ["low", "medium", "high"])
 
     let oaiProfile = HarnessProfile(name: "Proxy", kind: .openAICompatible, baseURL: "http://127.0.0.1:11434", selectedModel: "llama-local", disclosureAccepted: true)
     let disc2 = try await client.discoverModels(profile: oaiProfile, token: "sk-test")

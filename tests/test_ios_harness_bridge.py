@@ -36,7 +36,7 @@ class TestIosHarnessBridgeAndSetup(unittest.TestCase):
         planner_script = (
             "import json, os, sys; "
             "req = json.loads(sys.stdin.read()); "
-            "print(json.dumps({'op':'tap','target':'Stopwatch','rationale': f\"model={os.environ.get('KESTREL_HARNESS_MODEL')} goal={req['goal']}\"}))"
+            "print(json.dumps({'op':'tap','target':'Stopwatch','rationale': f\"model={os.environ.get('KESTREL_HARNESS_MODEL')} effort={os.environ.get('KESTREL_HARNESS_REASONING_EFFORT')} goal={req['goal']}\"}))"
         )
         cfg = HarnessBridgeConfig(
             name="Test Harness",
@@ -78,6 +78,7 @@ class TestIosHarnessBridgeAndSetup(unittest.TestCase):
                 {
                     "goal": "open stopwatch",
                     "model": "deep-model",
+                    "reasoning_effort": "high",
                     "observation_id": "r1",
                     "screen_summary": "obs=r1 controls=1",
                 }
@@ -91,9 +92,11 @@ class TestIosHarnessBridgeAndSetup(unittest.TestCase):
             with urllib.request.urlopen(plan_req, timeout=5.0) as resp:
                 planned = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(planned["model"], "deep-model")
+            self.assertEqual(planned["reasoning_effort"], "high")
             self.assertEqual(planned["step"]["op"], "tap")
             self.assertEqual(planned["step"]["target"], "Stopwatch")
             self.assertIn("model=deep-model", planned["step"]["rationale"])
+            self.assertIn("effort=high", planned["step"]["rationale"])
 
             # 4. /v1/harness/stop succeeds cleanly
             stop_req = urllib.request.Request(
