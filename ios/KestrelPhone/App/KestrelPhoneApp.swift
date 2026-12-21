@@ -11,395 +11,118 @@ private extension Color {
     }
 }
 
-/// Native SwiftUI iPhone companion app styled with Kestrel meadow/paper/sky design tokens.
+/// Kestrel iPhone companion app built on Kestrel's living sky + meadow horizon shaders
+/// (`KestrelSkyShader.metal` + `KestrelHorizonView`), with sky-pocket live voice transcripts
+/// and Field Notebook paper sheets for approvals and harness configuration.
 struct KestrelPhoneCompanionView: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = KestrelPhoneStore()
     @FocusState private var composerFocused: Bool
 
-    private var palette: KestrelTokens.Palette {
-        colorScheme == .dark ? KestrelTokens.dark : KestrelTokens.light
+    private var bridgeReady: Bool {
+        store.bridgeReady
     }
 
-    private var ruleColor: Color {
-        Color(hex: palette.ruleHex, opacity: palette.ruleAlpha)
-    }
-
-    private var subtitleText: String {
-        if let profile = store.activeProfile {
-            let model = profile.selectedModel.isEmpty ? "PICK MODEL" : profile.selectedModel
-            let effort = profile.selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !effort.isEmpty {
-                return "\(profile.name.uppercased()) · \(model) · \(effort.uppercased())"
-            }
-            return "\(profile.name.uppercased()) · \(model)"
+    private var headerSubtitle: String {
+        if store.speech.isListening {
+            return "Listening on iPhone mic"
         }
-        return store.runnerOnline ? "ON-PHONE RUNNER LIVE · OFFLINE FAST-PATH" : "ON-PHONE COMPANION"
+        if let profile = store.activeProfile {
+            let model = profile.selectedModel.isEmpty ? "Pick model" : profile.selectedModel
+            let effort = profile.selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+            return effort.isEmpty ? model : "\(model) · \(effort)"
+        }
+        return store.runnerOnline ? "On-phone runner live" : "Offline commands"
+    }
+
+    private var statusPillColor: Color {
+        if store.speech.isListening { return Color(hex: 0xAF2F28) }
+        if store.pendingApproval != nil || store.isBusy { return Color(hex: 0xDFCCAA) }
+        if store.lastErrorText != nil { return Color(hex: 0xAF2F28) }
+        return Color(hex: (store.runnerOnline || bridgeReady) ? 0x7EA097 : 0xDFCCAA)
+    }
+
+    private var statusPillTitle: String {
+        if store.pendingApproval != nil { return "Confirm" }
+        if store.isBusy { return "In flight" }
+        if let name = store.activeProfile?.name, !name.isEmpty { return name }
+        return "Link"
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: KestrelTokens.space4) {
-                // Brand + status strip
-                HStack(alignment: .center, spacing: KestrelTokens.space3) {
-                    KestrelLogoMark(size: 38, showTile: true)
-                    VStack(alignment: .leading, spacing: KestrelTokens.space1) {
+        ZStack(alignment: .bottom) {
+            // Living Metal Volumetric Cloud Sky + Wind-Blown Meadow Grass Canvas
+            KestrelHorizonView(
+                mood: store.currentMood,
+                audioLevel: store.speech.audioLevel
+            )
+
+            VStack(alignment: .leading, spacing: 0) {
+                // Quiet Top Bar (Echo K + Kestrel + Harness/Model/Reasoning pill)
+                HStack(alignment: .center, spacing: 11) {
+                    KestrelLogoMark(size: 32, showTile: true)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("Kestrel")
-                            .font(.system(size: KestrelTokens.textXl, weight: .regular, design: .serif))
-                            .tracking(-0.9)
-                            .foregroundStyle(Color(hex: palette.textHex))
-                        Text(subtitleText)
-                            .font(.system(size: KestrelTokens.textMicro, weight: .medium, design: .monospaced))
-                            .tracking(0.4)
-                            .foregroundStyle(Color(hex: palette.secondaryHex))
+                            .font(.system(size: 21, weight: .bold))
+                            .tracking(-0.7)
+                            .foregroundStyle(.white)
+                            .shadow(color: Color(hex: 0x042252, opacity: 0.28), radius: 8, y: 1)
+                        Text(headerSubtitle)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(Color(hex: 0xF7F4EA, opacity: 0.90))
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                     }
-                    Spacer()
-
-                    Button {
-                        store.showOnboardingSheet = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Color(hex: palette.textHex))
-                            .frame(width: 34, height: 34)
-                            .background(Color(hex: palette.controlHex))
-                            .overlay(Circle().stroke(ruleColor, lineWidth: 1))
-                            .clipShape(Circle())
-                    }
-                    .accessibilityLabel("Harness and runner settings")
-
-                    if store.speech.isListening {
-                        Text("MIC ON")
-                            .font(.system(size: KestrelTokens.textMicro, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color(hex: KestrelTokens.paperHex))
-                            .padding(.horizontal, KestrelTokens.space3)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.dangerHex))
-                            .clipShape(Capsule())
-                    } else {
-                        Text(store.controlOwner.rawValue.uppercased())
-                            .font(.system(size: KestrelTokens.textMicro, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color(hex: KestrelTokens.paperHex))
-                            .padding(.horizontal, KestrelTokens.space3)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: store.controlOwner == .idle ? palette.accentHex : palette.warmHex))
-                            .clipShape(Capsule())
-                    }
-                }
-                .padding(.bottom, KestrelTokens.space2)
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(ruleColor).frame(height: 1)
-                }
-
-                // Telemetry status panel + live Dynamic Island & Harness pills
-                VStack(alignment: .leading, spacing: KestrelTokens.space2) {
-                    HStack {
-                        Text("01")
-                            .font(.system(size: KestrelTokens.textXs, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Color(hex: palette.creamHex))
-                        Text("CURRENT STATE")
-                            .font(.system(size: KestrelTokens.textMicro, weight: .medium, design: .monospaced))
-                            .tracking(0.9)
-                            .foregroundStyle(Color(hex: palette.creamHex))
-                        Spacer()
-
-                        Button {
-                            store.showOnboardingSheet = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(Color(hex: store.activeProfile != nil ? palette.skyHex : palette.mutedHex))
-                                    .frame(width: 7, height: 7)
-                                Text(store.activeProfile == nil ? "LINK HARNESS" : "HARNESS")
-                                    .font(.system(size: KestrelTokens.textMicro, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Color(hex: palette.textHex))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color(hex: palette.controlHex))
-                            .overlay(Capsule().stroke(ruleColor, lineWidth: 1))
-                            .clipShape(Capsule())
-                        }
-
-                        Button {
-                            Task {
-                                if store.liveActivity.isActive {
-                                    await store.liveActivity.endAll(finalStep: "Dynamic Island paused")
-                                    store.statusText = "Dynamic Island paused."
-                                } else {
-                                    await store.liveActivity.startOrUpdate(
-                                        taskTitle: "Kestrel",
-                                        phase: store.speech.isListening ? "MIC" : "READY",
-                                        currentStep: store.statusText,
-                                        controlOwner: store.controlOwner.rawValue,
-                                        macRequired: store.macRequired,
-                                        listening: store.speech.isListening
-                                    )
-                                    if let err = store.liveActivity.lastError {
-                                        store.statusText = err
-                                    } else {
-                                        store.statusText = "Dynamic Island active."
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(Color(hex: store.liveActivity.isActive ? palette.successHex : palette.mutedHex))
-                                    .frame(width: 7, height: 7)
-                                Text(store.liveActivity.isActive ? "ISLAND" : "START")
-                                    .font(.system(size: KestrelTokens.textMicro, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Color(hex: palette.textHex))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color(hex: palette.controlHex))
-                            .overlay(Capsule().stroke(ruleColor, lineWidth: 1))
-                            .clipShape(Capsule())
-                        }
-                    }
-
-                    Text(store.speech.errorMessage ?? store.liveActivity.lastError ?? store.statusText)
-                        .font(.system(size: KestrelTokens.textMd, weight: .regular))
-                        .foregroundStyle(Color(hex: palette.textHex))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    HStack(spacing: KestrelTokens.space3) {
-                        let bridgeReady = store.activeProfile?.kind == .kestrelBridge
-                        let statusIcon = store.runnerOnline ? "checkmark.circle.fill" : (bridgeReady ? "wifi" : "circle.dashed")
-                        let statusLabel = store.runnerOnline ? "Runner live" : (bridgeReady ? "Mac bridge ready" : "Runner offline")
-                        Label(statusLabel, systemImage: statusIcon)
-                            .font(.system(size: KestrelTokens.textMicro, design: .monospaced))
-                            .foregroundStyle(Color(hex: (store.runnerOnline || bridgeReady) ? palette.successHex : palette.secondaryHex))
-                        if let ms = store.runnerLatencyMs {
-                            Text("\(ms) ms")
-                                .font(.system(size: KestrelTokens.textMicro, design: .monospaced))
-                                .foregroundStyle(Color(hex: palette.secondaryHex))
-                        }
-                        Spacer()
-                        Button("Refresh") {
-                            Task { await store.probeRunner() }
-                        }
-                        .font(.system(size: KestrelTokens.textMicro, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color(hex: palette.skyHex))
-                    }
-
-                    if store.speech.isListening {
-                        VoiceLevelBars(level: store.speech.audioLevel, barColor: Color(hex: palette.dangerHex))
-                            .frame(height: 18)
-                            .padding(.top, 2)
-                    }
-                }
-                .padding(KestrelTokens.space4)
-                .background(Color(hex: palette.surfaceHex))
-                .overlay(
-                    RoundedRectangle(cornerRadius: KestrelTokens.radiusLg)
-                        .stroke(ruleColor, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: KestrelTokens.radiusLg))
-
-                // Bound affirmative approval card
-                if let approvalReq = store.pendingApproval {
-                    let approval = approvalReq.binding
-                    VStack(alignment: .leading, spacing: KestrelTokens.space2) {
-                        Text("AFFIRMATIVE APPROVAL")
-                            .font(.system(size: KestrelTokens.textMicro, weight: .semibold, design: .monospaced))
-                            .tracking(0.9)
-                            .foregroundStyle(Color(hex: palette.creamHex))
-                        Text("Confirm before Kestrel acts")
-                            .font(.system(size: KestrelTokens.textLg, weight: .regular, design: .serif))
-                            .foregroundStyle(Color(hex: palette.textHex))
-                        if let recipient = approval.recipient {
-                            Text("Recipient: \(recipient)")
-                                .font(.system(size: KestrelTokens.textSm))
-                                .foregroundStyle(Color(hex: palette.secondaryHex))
-                        }
-                        if let content = approval.content {
-                            Text("Action: \(content)")
-                                .font(.system(size: KestrelTokens.textXs))
-                                .foregroundStyle(Color(hex: palette.mutedHex))
-                                .lineLimit(3)
-                        }
-                        Text("Bound to screen \(approval.observationId). Countdown never auto-approves.")
-                            .font(.system(size: KestrelTokens.textMicro, design: .monospaced))
-                            .foregroundStyle(Color(hex: palette.mutedHex))
-                        HStack(spacing: KestrelTokens.space3) {
-                            Button {
-                                store.decideApproval(approve: false)
-                            } label: {
-                                Text("Deny")
-                                    .font(.system(size: KestrelTokens.textSm, weight: .semibold))
-                                    .foregroundStyle(Color(hex: palette.textHex))
-                                    .frame(maxWidth: .infinity, minHeight: 40)
-                                    .background(Color(hex: palette.controlHex))
-                                    .overlay(Capsule().stroke(ruleColor, lineWidth: 1))
-                                    .clipShape(Capsule())
-                            }
-                            Button {
-                                store.decideApproval(approve: true)
-                            } label: {
-                                Text("Approve")
-                                    .font(.system(size: KestrelTokens.textSm, weight: .semibold))
-                                    .foregroundStyle(Color(hex: KestrelTokens.paperHex))
-                                    .frame(maxWidth: .infinity, minHeight: 40)
-                                    .background(Color(hex: palette.accentHex))
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        .padding(.top, KestrelTokens.space1)
-                    }
-                    .padding(KestrelTokens.space4)
-                    .background(Color(hex: palette.surfaceHex))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: KestrelTokens.radiusLg)
-                            .stroke(Color(hex: palette.warmHex), lineWidth: 1.5)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: KestrelTokens.radiusLg))
-                }
-
-                // Composer bar
-                HStack(spacing: KestrelTokens.space2) {
-                    TextField("Ask Kestrel on this iPhone...", text: $store.taskInput)
-                        .focused($composerFocused)
-                        .submitLabel(.send)
-                        .onSubmit {
-                            composerFocused = false
-                            store.submitCurrentCommand()
-                        }
-                        .font(.system(size: KestrelTokens.textBase))
-                        .foregroundStyle(Color(hex: palette.textHex))
-
-                    if !store.taskInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.speech.isListening {
-                        Button {
-                            composerFocused = false
-                            store.submitCurrentCommand()
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(Color(hex: KestrelTokens.paperHex))
-                                .frame(width: 34, height: 34)
-                                .background(Color(hex: palette.skyHex))
-                                .clipShape(Circle())
-                        }
-                    }
-
+                    Spacer(minLength: 8)
                     Button {
                         composerFocused = false
-                        store.toggleVoice()
+                        store.showOnboardingSheet = true
                     } label: {
-                        Text(store.speech.isListening ? "Done" : "Voice")
-                            .font(.system(size: KestrelTokens.textXs, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color(hex: KestrelTokens.paperHex))
-                            .padding(.horizontal, KestrelTokens.space3)
-                            .frame(minHeight: 36)
-                            .background(Color(hex: store.speech.isListening ? palette.dangerHex : palette.accentHex))
-                            .clipShape(Capsule())
-                    }
-                }
-                .padding(.horizontal, KestrelTokens.space4)
-                .padding(.vertical, KestrelTokens.space3)
-                .background(Color(hex: palette.controlHex))
-                .overlay(
-                    RoundedRectangle(cornerRadius: KestrelTokens.radiusXl)
-                        .stroke(ruleColor, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: KestrelTokens.radiusXl))
-
-                // Recent commands log
-                if !store.recentCommands.isEmpty {
-                    VStack(alignment: .leading, spacing: KestrelTokens.space2) {
-                        Text("02 RECENT COMMANDS")
-                            .font(.system(size: KestrelTokens.textMicro, weight: .medium, design: .monospaced))
-                            .tracking(0.9)
-                            .foregroundStyle(Color(hex: palette.creamHex))
-                        ForEach(store.recentCommands.prefix(4)) { entry in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.text)
-                                    .font(.system(size: KestrelTokens.textSm, weight: .medium))
-                                    .foregroundStyle(Color(hex: palette.textHex))
-                                    .lineLimit(2)
-                                Text(entry.status)
-                                    .font(.system(size: KestrelTokens.textMicro, design: .monospaced))
-                                    .foregroundStyle(Color(hex: palette.secondaryHex))
-                                    .lineLimit(2)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 4)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(statusPillColor)
+                                .frame(width: 8, height: 8)
+                            Text(statusPillTitle)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
                         }
-                    }
-                    .padding(KestrelTokens.space4)
-                    .background(Color(hex: palette.surfaceHex))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: KestrelTokens.radiusLg)
-                            .stroke(ruleColor, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: KestrelTokens.radiusLg))
-                }
-
-                Spacer()
-
-                // Dedicated Hold-to-Talk primary button (hold to transcribe, release to send & start; quick tap toggles)
-                HStack(spacing: KestrelTokens.space2) {
-                    Image(systemName: store.speech.isListening ? "waveform" : "mic.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(
-                        store.isHoldingVoice
-                            ? "LISTENING · RELEASE TO SEND"
-                            : (store.speech.isListening ? "TAP TO SEND VOICE TASK" : "HOLD TO TALK · RELEASE TO START")
-                    )
-                    .font(.system(size: KestrelTokens.textXs, weight: .semibold, design: .monospaced))
-                    .tracking(0.6)
-                }
-                .foregroundStyle(Color(hex: KestrelTokens.paperHex))
-                .frame(maxWidth: .infinity, minHeight: 54)
-                .background(Color(hex: store.speech.isListening ? palette.dangerHex : palette.accentHex))
-                .overlay(
-                    Capsule().stroke(
-                        Color(hex: store.isHoldingVoice ? KestrelTokens.paperHex : palette.accentHex, opacity: store.isHoldingVoice ? 0.65 : 0.0),
-                        lineWidth: 2
-                    )
-                )
-                .clipShape(Capsule())
-                .scaleEffect(store.isHoldingVoice ? 0.98 : 1.0)
-                .animation(.easeOut(duration: 0.12), value: store.isHoldingVoice)
-                .contentShape(Capsule())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            composerFocused = false
-                            if !store.isHoldingVoice {
-                                store.beginHoldToTalk()
-                            }
-                        }
-                        .onEnded { _ in
-                            store.endHoldToTalk()
-                        }
-                )
-                .accessibilityLabel("Hold to talk, release to send and start task")
-
-                // Always-available immediate Stop button
-                Button {
-                    composerFocused = false
-                    store.stopImmediately(source: "Stop button")
-                } label: {
-                    Label("STOP IMMEDIATELY", systemImage: "stop.circle.fill")
-                        .font(.system(size: KestrelTokens.textSm, weight: .semibold, design: .monospaced))
-                        .tracking(0.6)
-                        .foregroundStyle(Color(hex: KestrelTokens.paperHex))
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .background(Color(hex: palette.dangerHex))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color(hex: 0x0C1F33, opacity: 0.36))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 1))
                         .clipShape(Capsule())
+                    }
+                    .accessibilityLabel("Harness, model, and reasoning settings")
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 12)
+
+                // Open Sky Clearing Stage — holds status, live serif voice transcript, or goal
+                skyStage
+                    .padding(.horizontal, 26)
+                    .padding(.top, 52)
+
+                Spacer(minLength: 20)
+
+                // Meadow Ground Stage — live steps / recent hairline / tactile controls
+                if let approvalReq = store.pendingApproval {
+                    FieldNotebookApprovalSheet(
+                        request: approvalReq,
+                        onApprove: { store.decideApproval(approve: true) },
+                        onDeny: { store.decideApproval(approve: false) }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    meadowStage
+                        .padding(.horizontal, 22)
+                        .padding(.bottom, 14)
                 }
             }
-            .padding(KestrelTokens.space4)
-            .background(Color(hex: palette.canvasHex).ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
-            .sheet(isPresented: $store.showOnboardingSheet) {
-                KestrelOnboardingSheet(store: store)
-            }
+        }
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: store.currentMood)
+        .sheet(isPresented: $store.showOnboardingSheet) {
+            KestrelOnboardingSheet(store: store)
         }
         .task {
             await store.onAppear()
@@ -417,24 +140,356 @@ struct KestrelPhoneCompanionView: View {
             store.startVoiceFromShortcut()
         }
     }
+
+    // MARK: - Open Sky Clearing Stage
+
+    @ViewBuilder
+    private var skyStage: some View {
+        switch store.currentMood {
+        case .listening:
+            VStack(alignment: .leading, spacing: 14) {
+                let spoken = store.liveVoiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(spoken.isEmpty ? "Listening..." : "“\(spoken)”")
+                    .font(.system(size: 30, weight: .regular, design: .serif))
+                    .foregroundStyle(.white)
+                    .shadow(color: Color(hex: 0x042252, opacity: 0.30), radius: 10, y: 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .animation(.easeOut(duration: 0.12), value: spoken)
+            }
+
+        case .running:
+            VStack(alignment: .leading, spacing: 8) {
+                Text(store.activeGoalTitle.isEmpty ? "Running task..." : store.activeGoalTitle)
+                    .font(.system(size: 25, weight: .regular, design: .serif))
+                    .foregroundStyle(.white)
+                    .shadow(color: Color(hex: 0x042252, opacity: 0.28), radius: 10, y: 2)
+                    .lineLimit(3)
+            }
+
+        case .approval:
+            Text("Waiting on your okay before acting.")
+                .font(.system(size: 22, weight: .regular, design: .serif))
+                .foregroundStyle(Color(hex: 0xF7F4EA, opacity: 0.94))
+
+        case .done:
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Done.")
+                    .font(.system(size: 14, design: .monospaced))
+                    .foregroundStyle(Color(hex: 0xDFCCAA))
+                Text(store.lastCompletedSummary ?? "Task completed.")
+                    .font(.system(size: 28, weight: .regular, design: .serif))
+                    .foregroundStyle(.white)
+                    .shadow(color: Color(hex: 0x042252, opacity: 0.26), radius: 10, y: 2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case .error:
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Could not complete")
+                    .font(.system(size: 27, weight: .regular, design: .serif))
+                    .foregroundStyle(.white)
+                Text(store.lastErrorText ?? "Check your harness connection and try again.")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color(hex: 0xF7F4EA, opacity: 0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case .idle:
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ready when you are.")
+                    .font(.system(size: 30, weight: .regular, design: .serif))
+                    .foregroundStyle(.white)
+                    .shadow(color: Color(hex: 0x042252, opacity: 0.26), radius: 10, y: 2)
+                Text(store.connectionStatus)
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(Color(hex: 0xF7F4EA, opacity: 0.88))
+            }
+        }
+    }
+
+    // MARK: - Meadow Ground Stage
+
+    @ViewBuilder
+    private var meadowStage: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if store.currentMood == .listening {
+                // Live horizon acoustic bars — composer stays completely hidden while speaking!
+                HorizonVoiceWave(level: store.speech.audioLevel)
+                    .frame(height: 36)
+                    .padding(.bottom, 6)
+
+                Text(store.voiceCancelArmed ? "Release to cancel" : "Slide left to cancel")
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(Color(hex: store.voiceCancelArmed ? 0xF29B91 : 0xDFCCAA))
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else if store.currentMood == .running {
+                // Real live step sequence in the deep meadow
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(store.liveSteps.enumerated()), id: \.offset) { idx, step in
+                        let isCurrent = idx == store.liveSteps.count - 1
+                        HStack(spacing: 10) {
+                            Text(isCurrent ? "●" : "✓")
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundStyle(Color(hex: isCurrent ? 0xDFCCAA : 0x7EA097))
+                            Text(step)
+                                .font(.system(size: 15, weight: isCurrent ? .semibold : .regular))
+                                .foregroundStyle(Color(hex: 0xF7F4EA, opacity: isCurrent ? 1.0 : 0.72))
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(.bottom, 6)
+            } else if store.currentMood == .error {
+                // Directional recovery actions
+                Button {
+                    Task {
+                        store.lastErrorText = nil
+                        await store.refreshModelsForActiveProfile()
+                        await store.probeRunner()
+                    }
+                } label: {
+                    Text("Reconnect \(store.activeProfile?.name ?? "harness")")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(hex: 0x1E5279))
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(Color(hex: 0xF7F4EA))
+                        .clipShape(Capsule())
+                }
+
+                Button {
+                    store.showOnboardingSheet = true
+                } label: {
+                    Text("Switch harness or link new URL")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Color(hex: 0xF7F4EA))
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .background(Color(hex: 0x15191E, opacity: 0.56))
+                        .overlay(Capsule().stroke(Color(hex: 0xF7F4EA, opacity: 0.24), lineWidth: 1))
+                        .clipShape(Capsule())
+                }
+            } else {
+                // Quiet single-line last run hairline (no SaaS card box!)
+                if let last = store.recentCommands.first {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Rectangle()
+                            .fill(Color(hex: 0xF7F4EA, opacity: 0.20))
+                            .frame(height: 1)
+                            .padding(.bottom, 4)
+                        Text(store.currentMood == .done ? last.status : last.text)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(Color(hex: 0xDFCCAA, opacity: 0.90))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 4)
+                }
+
+                // Quiet optional type bar (only for typed input — voice never dumps text here!)
+                HStack(spacing: 10) {
+                    TextField(
+                        "Task",
+                        text: $store.taskInput,
+                        prompt: Text(store.currentMood == .done ? "Follow up on this task..." : "Type a task instead...")
+                            .foregroundColor(.white.opacity(0.74))
+                    )
+                    .focused($composerFocused)
+                    .submitLabel(.send)
+                    .onSubmit {
+                        composerFocused = false
+                        store.submitCurrentCommand()
+                    }
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color(hex: 0xF7F4EA))
+                    .tint(Color(hex: 0x82D3FA))
+
+                    if !store.taskInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            composerFocused = false
+                            store.submitCurrentCommand()
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(Color(hex: 0x064ED8))
+                                .clipShape(Circle())
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(Color(hex: 0x15191E, opacity: 0.58))
+                .overlay(Capsule().stroke(Color(hex: 0xF7F4EA, opacity: 0.20), lineWidth: 1))
+                .clipShape(Capsule())
+            }
+
+            // Primary bottom meadow anchor: Stop when running, Hold-to-Talk otherwise
+            if store.currentMood == .running {
+                Button {
+                    composerFocused = false
+                    store.stopImmediately(source: "Stop button")
+                } label: {
+                    HStack(spacing: 10) {
+                        Circle().fill(Color(hex: 0xF7F4EA)).frame(width: 11, height: 11)
+                        Text("Stop immediately")
+                            .font(.system(size: 16, weight: .semibold))
+                        Spacer()
+                        Text("Mac + phone")
+                            .font(.system(size: 12, design: .monospaced))
+                            .opacity(0.80)
+                    }
+                    .foregroundStyle(Color(hex: 0xF7F4EA))
+                    .padding(.horizontal, 22)
+                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .background(Color(hex: 0xAF2F28))
+                    .clipShape(Capsule())
+                }
+            } else if store.currentMood != .error {
+                holdToTalkButton
+            }
+        }
+    }
+
+    private var holdToTalkButton: some View {
+        let listening = store.speech.isListening || store.isHoldingVoice
+        return HStack(spacing: 12) {
+            Circle()
+                .fill(listening ? Color(hex: 0xF7F4EA) : Color(hex: 0x064ED8))
+                .frame(width: 12, height: 12)
+            Text(
+                store.voiceCancelArmed
+                    ? "Release to cancel"
+                    : (store.isHoldingVoice ? "Release to send" : (store.speech.isListening ? "Tap to send" : "Hold to talk"))
+            )
+            .font(.system(size: 16, weight: .semibold))
+            Spacer()
+            Text(listening ? "Listening" : "Release to start")
+                .font(.system(size: 12, design: .monospaced))
+                .opacity(0.68)
+        }
+        .foregroundStyle(listening ? Color(hex: 0xF7F4EA) : Color(hex: 0x1E5279))
+        .padding(.horizontal, 22)
+        .frame(maxWidth: .infinity, minHeight: 58)
+        .background(listening ? Color(hex: 0xAF2F28) : Color(hex: 0xF7F4EA))
+        .overlay(
+            Capsule().stroke(
+                Color(hex: 0xF7F4EA, opacity: store.isHoldingVoice ? 0.85 : 0.0),
+                lineWidth: 2
+            )
+        )
+        .clipShape(Capsule())
+        .scaleEffect(store.isHoldingVoice ? 0.98 : 1.0)
+        .animation(.easeOut(duration: 0.12), value: store.isHoldingVoice)
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    composerFocused = false
+                    if !store.isHoldingVoice {
+                        store.beginHoldToTalk()
+                    }
+                    store.updateHoldDrag(translationX: value.translation.width)
+                }
+                .onEnded { _ in
+                    store.endHoldToTalk()
+                }
+        )
+        .accessibilityLabel("Hold to talk, release to start task, slide left to cancel")
+    }
 }
 
-private struct VoiceLevelBars: View {
-    let level: CGFloat
-    let barColor: Color
+/// Tactile Field Notebook paper approval sheet (#f7f4ea + #1e5279 ink).
+private struct FieldNotebookApprovalSheet: View {
+    let request: OrchestratorApprovalRequest
+    let onApprove: () -> Void
+    let onDeny: () -> Void
 
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(0..<12, id: \.self) { idx in
-                let threshold = CGFloat(idx + 1) / 12.0
-                let active = level >= threshold * 0.85
+        let approval = request.binding
+        VStack(alignment: .leading, spacing: 14) {
+            Capsule()
+                .fill(Color(hex: 0x1E5279, opacity: 0.22))
+                .frame(width: 44, height: 5)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 10)
+
+            Text("Confirm before Kestrel acts")
+                .font(.system(size: 24, weight: .regular, design: .serif))
+                .foregroundStyle(Color(hex: 0x1E5279))
+
+            Rectangle().fill(Color(hex: 0x1E5279, opacity: 0.16)).frame(height: 1)
+
+            if let recipient = approval.recipient, !recipient.isEmpty {
+                HStack {
+                    Text("Recipient")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Color(hex: 0x4D6C82))
+                        .frame(width: 86, alignment: .leading)
+                    Text(recipient)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color(hex: 0x1E5279))
+                }
+            }
+
+            if let content = approval.content, !content.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Action")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Color(hex: 0x4D6C82))
+                    Text("“\(content)”")
+                        .font(.system(size: 18, weight: .regular, design: .serif))
+                        .foregroundStyle(Color(hex: 0x343C1C))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Text("Bound to screen \(approval.observationId) · Single-use · Never auto-approves")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(Color(hex: 0x754019))
+
+            VStack(spacing: 10) {
+                Button(action: onApprove) {
+                    Text("Confirm and continue")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(hex: 0xF7F4EA))
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .background(Color(hex: 0x1E5279))
+                        .clipShape(Capsule())
+                }
+                Button(action: onDeny) {
+                    Text("Cancel and keep draft")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Color(hex: 0x1E5279))
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .overlay(Capsule().stroke(Color(hex: 0x1E5279, opacity: 0.28), lineWidth: 1.5))
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 26)
+        .background(Color(hex: 0xF7F4EA))
+        .clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
+        .ignoresSafeArea(edges: .bottom)
+    }
+}
+
+private struct HorizonVoiceWave: View {
+    let level: CGFloat
+    private let weights: [CGFloat] = [0.22, 0.38, 0.60, 0.85, 0.72, 1.0, 0.92, 0.78, 0.88, 0.65, 0.48, 0.70, 0.52, 0.34, 0.26, 0.40, 0.28, 0.18]
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(0..<weights.count, id: \.self) { idx in
+                let h = max(5, (0.22 + level * 0.95) * weights[idx] * 34)
                 Capsule()
-                    .fill(active ? barColor : barColor.opacity(0.22))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: active ? 16 : 6)
+                    .fill(Color(hex: 0xF7F4EA, opacity: 0.88))
+                    .frame(width: 4, height: h)
                     .animation(.easeOut(duration: 0.08), value: level)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 }
 

@@ -56,7 +56,9 @@ final class KestrelLiveActivityManager: ObservableObject {
         currentStep: String,
         controlOwner: String,
         macRequired: Bool,
-        listening: Bool
+        listening: Bool,
+        modelSummary: String = "",
+        progress: Double = 0.25
     ) async {
         refreshAuthorization()
         guard activitiesEnabled else {
@@ -70,7 +72,9 @@ final class KestrelLiveActivityManager: ObservableObject {
             currentStep: currentStep,
             controlOwner: controlOwner,
             macRequired: macRequired,
-            listening: listening
+            listening: listening,
+            modelSummary: modelSummary,
+            progress: progress
         )
 
         do {
@@ -85,11 +89,13 @@ final class KestrelLiveActivityManager: ObservableObject {
 
     func endAll(finalStep: String = "Stopped by owner") async {
         let finalState = KestrelActivityAttributes.ContentState(
-            phase: "STOP",
+            phase: "PAUSED",
             currentStep: finalStep,
             controlOwner: "manual",
             macRequired: false,
-            listening: false
+            listening: false,
+            modelSummary: "Manual control active",
+            progress: 0.12
         )
         await ActivityKitBridge.endAll(finalState: finalState)
         isActive = false

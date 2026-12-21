@@ -274,7 +274,7 @@ def build_and_install_ios_app(
         "-scheme",
         "KestrelPhoneApp",
         "-destination",
-        f"id={device_id}",
+        "generic/platform=iOS",
         "-derivedDataPath",
         str(derived),
         "-allowProvisioningUpdates",

@@ -28,6 +28,18 @@ final class KestrelPhoneStore: ObservableObject {
     @Published var profiles: [HarnessProfile] = []
     @Published var activeProfileId: String?
     @Published var discoveredModels: [HarnessModelInfo] = []
+    private var discoveryID = UUID()
+    @Published private var connectedProfileID: String?
+    var bridgeReady: Bool {
+        activeProfile?.kind == .kestrelBridge && connectedProfileID == activeProfile?.id
+    }
+    var connectionStatus: String {
+        if runnerOnline { return "On-phone runner live" }
+        guard let profile = activeProfile else { return "Link a harness to run any model" }
+        if isLoadingModels { return "Checking connection…" }
+        if profile.kind != .kestrelBridge { return harnessError == nil ? profile.name : "Check harness settings" }
+        return bridgeReady ? "Mac bridge connected" : "Mac bridge unavailable"
+    }
     @Published var isLoadingModels = false
     @Published var harnessError: String?
 
@@ -40,16 +52,40 @@ final class KestrelPhoneStore: ObservableObject {
     @Published var lastControlCount: Int?
 
     @Published var taskInput = ""
+    @Published var liveVoiceTranscript = ""
+    @Published var activeGoalTitle = ""
+    @Published var liveSteps: [String] = []
+    @Published var lastCompletedSummary: String?
+    @Published var lastErrorText: String?
     @Published var controlOwner: ControlOwner = .idle
     @Published var macRequired = false
     @Published var isBusy = false
     @Published var isHoldingVoice = false
-    @Published var statusText = "Hold the Voice button to speak, release to send and start. Link any harness in Setup to use any model."
+    @Published var voiceCancelArmed = false
+    @Published var statusText = "Ready when you are."
     @Published var pendingApproval: OrchestratorApprovalRequest?
     @Published var recentCommands: [CommandEntry] = []
     @Published var showOnboardingSheet = false
 
     private var holdStartedAt: Date?
+    private var shortcutAutoSendTask: Task<Void, Never>?
+    private var listeningFromShortcut = false
+
+    var currentMood: KestrelHorizonMood {
+        if pendingApproval != nil { return .approval }
+        if speech.isListening || isHoldingVoice { return .listening }
+        if isBusy { return .running }
+        if lastErrorText != nil { return .error }
+        if lastCompletedSummary != nil { return .done }
+        return .idle
+    }
+
+    var activeModelSummary: String {
+        guard let profile = activeProfile else { return "Offline fast-path" }
+        let model = profile.selectedModel.isEmpty ? "Pick model" : profile.selectedModel
+        let effort = profile.selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        return effort.isEmpty ? "\(profile.name) · \(model)" : "\(profile.name) · \(model) · \(effort)"
+    }
 
     let speech = KestrelSpeechController()
     let liveActivity = KestrelLiveActivityManager()
@@ -120,7 +156,7 @@ final class KestrelPhoneStore: ObservableObject {
     func onAppear() async {
         UIDevice.current.isBatteryMonitoringEnabled = true
         await probeRunner()
-        if activeProfile != nil && discoveredModels.isEmpty {
+        if activeProfile != nil && !isLoadingModels && discoveredModels.isEmpty {
             await refreshModelsForActiveProfile()
         }
     }
@@ -128,12 +164,14 @@ final class KestrelPhoneStore: ObservableObject {
     func ensureLiveActivityReadyIfForeground() async {
         guard UIApplication.shared.applicationState == .active, !liveActivity.isActive else { return }
         await liveActivity.startOrUpdate(
-            taskTitle: "Kestrel",
+            taskTitle: activeProfile?.name ?? "Kestrel",
             phase: "READY",
-            currentStep: runnerOnline ? "On-phone runner live" : (activeProfile?.kind == .kestrelBridge ? "Mac bridge ready" : "Ready for voice or text command"),
+            currentStep: connectionStatus,
             controlOwner: controlOwner.rawValue,
             macRequired: macRequired,
-            listening: false
+            listening: false,
+            modelSummary: activeModelSummary,
+            progress: 0.25
         )
     }
 
@@ -275,12 +313,17 @@ final class KestrelPhoneStore: ObservableObject {
             discoveredModels = []
             return
         }
+        let request = UUID()
+        discoveryID = request
+        connectedProfileID = nil
         isLoadingModels = true
         harnessError = nil
-        defer { isLoadingModels = false }
+        defer { if discoveryID == request { isLoadingModels = false } }
 
         do {
             let result = try await harnessClient.discoverModels(profile: profile, token: activeToken)
+            guard discoveryID == request, activeProfile?.id == profile.id else { return }
+            connectedProfileID = profile.id
             discoveredModels = result.models
             if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
                 if profiles[idx].name == profile.kind.displayName && !result.harnessName.isEmpty {
@@ -293,6 +336,8 @@ final class KestrelPhoneStore: ObservableObject {
             }
             statusText = "Linked to \(result.harnessName) (\(result.models.count) models available)."
         } catch {
+            guard discoveryID == request, activeProfile?.id == profile.id else { return }
+            discoveredModels = []
             harnessError = error.localizedDescription
         }
     }
@@ -341,33 +386,64 @@ final class KestrelPhoneStore: ObservableObject {
     func beginHoldToTalk() {
         guard !isHoldingVoice else { return }
         if speech.isListening {
-            // Tapping again while in toggle-listening mode finishes and submits.
             finishVoiceAndSubmit()
             return
         }
         isHoldingVoice = true
+        voiceCancelArmed = false
         holdStartedAt = Date()
+        lastErrorText = nil
+        lastCompletedSummary = nil
+        liveVoiceTranscript = ""
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        taskInput = ""
-        startSpeechCapture(instruction: "Listening... keep holding, release to send and start.")
+        startSpeechCapture(instruction: "Listening...")
+    }
+
+    func updateHoldDrag(translationX: CGFloat) {
+        guard isHoldingVoice else { return }
+        let shouldCancel = translationX < -72
+        if shouldCancel != voiceCancelArmed {
+            voiceCancelArmed = shouldCancel
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
     }
 
     func endHoldToTalk() {
         guard isHoldingVoice else { return }
+        let cancelled = voiceCancelArmed
         isHoldingVoice = false
+        voiceCancelArmed = false
         let heldSeconds = holdStartedAt.map { Date().timeIntervalSince($0) } ?? 0
         holdStartedAt = nil
+
+        if cancelled {
+            speech.stopListening()
+            liveVoiceTranscript = ""
+            statusText = "Cancelled."
+            Task {
+                await liveActivity.startOrUpdate(
+                    taskTitle: activeProfile?.name ?? "Kestrel",
+                    phase: "READY",
+                    currentStep: "Ready for voice or text",
+                    controlOwner: controlOwner.rawValue,
+                    macRequired: macRequired,
+                    listening: false,
+                    modelSummary: activeModelSummary,
+                    progress: 0.25
+                )
+            }
+            return
+        }
 
         // A quick tap (< 0.28s) keeps hands-free listening active until tapped again.
         if heldSeconds < 0.28 {
             if speech.isListening {
-                statusText = "Listening... speak now, then tap Done to send."
+                statusText = "Listening... tap again to send."
             }
             return
         }
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        statusText = "Finishing transcription..."
         Task {
             try? await Task.sleep(nanoseconds: 220_000_000)
             finishVoiceAndSubmit()
@@ -376,9 +452,13 @@ final class KestrelPhoneStore: ObservableObject {
 
     func startVoiceFromShortcut() {
         guard !speech.isListening else { return }
-        taskInput = ""
+        liveVoiceTranscript = ""
+        lastErrorText = nil
+        lastCompletedSummary = nil
+        listeningFromShortcut = true
+        shortcutAutoSendTask?.cancel()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        startSpeechCapture(instruction: "Listening from shortcut... speak now, then tap Done.")
+        startSpeechCapture(instruction: "Listening from Action Button...")
     }
 
     func toggleVoice() {
@@ -386,46 +466,65 @@ final class KestrelPhoneStore: ObservableObject {
             finishVoiceAndSubmit()
             return
         }
-        startSpeechCapture(instruction: "Listening... speak now, then tap Done.")
+        liveVoiceTranscript = ""
+        listeningFromShortcut = false
+        startSpeechCapture(instruction: "Listening...")
     }
 
     private func finishVoiceAndSubmit() {
-        let captured = (taskInput.isEmpty ? speech.transcript : taskInput)
+        shortcutAutoSendTask?.cancel()
+        shortcutAutoSendTask = nil
+        listeningFromShortcut = false
+        let captured = (liveVoiceTranscript.isEmpty ? speech.transcript : liveVoiceTranscript)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         speech.stopListening()
+        liveVoiceTranscript = ""
         if !captured.isEmpty {
-            taskInput = captured
-            submitCurrentCommand()
+            Task {
+                await runCommand(captured)
+            }
         } else {
-            statusText = "Microphone released. No speech captured."
+            statusText = "Ready when you are."
             Task {
                 await liveActivity.startOrUpdate(
-                    taskTitle: "Kestrel",
+                    taskTitle: activeProfile?.name ?? "Kestrel",
                     phase: "READY",
                     currentStep: "Microphone released",
                     controlOwner: controlOwner.rawValue,
                     macRequired: macRequired,
-                    listening: false
+                    listening: false,
+                    modelSummary: activeModelSummary,
+                    progress: 0.25
                 )
             }
         }
     }
 
     private func startSpeechCapture(instruction: String) {
-        statusText = "Starting microphone..."
+        statusText = instruction
         Task {
             let started = await speech.startListening { [weak self] liveText in
                 guard let self else { return }
-                self.taskInput = liveText
-                self.statusText = "Heard: \"\(liveText)\""
+                // Keep live voice transcript strictly in the sky clearing, NEVER in the text composer.
+                self.liveVoiceTranscript = liveText
+                if self.listeningFromShortcut && !self.isHoldingVoice {
+                    self.shortcutAutoSendTask?.cancel()
+                    self.shortcutAutoSendTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 1_350_000_000)
+                        guard let self, !Task.isCancelled, self.speech.isListening else { return }
+                        self.finishVoiceAndSubmit()
+                    }
+                }
                 Task {
                     await self.liveActivity.startOrUpdate(
-                        taskTitle: "Kestrel Voice",
+                        taskTitle: "Listening...",
                         phase: "MIC",
-                        currentStep: liveText,
+                        currentStep: "“\(liveText)”",
                         controlOwner: "phone",
                         macRequired: self.macRequired,
-                        listening: true
+                        listening: true,
+                        modelSummary: self.activeModelSummary,
+                        progress: 0.62
                     )
                 }
             }
@@ -433,16 +532,19 @@ final class KestrelPhoneStore: ObservableObject {
                 controlOwner = .phone
                 statusText = instruction
                 await liveActivity.startOrUpdate(
-                    taskTitle: "Kestrel Voice",
+                    taskTitle: "Listening...",
                     phase: "MIC",
-                    currentStep: "Listening for voice command...",
+                    currentStep: "Speak your task...",
                     controlOwner: "phone",
                     macRequired: macRequired,
-                    listening: true
+                    listening: true,
+                    modelSummary: activeModelSummary,
+                    progress: 0.48
                 )
             } else {
                 isHoldingVoice = false
-                statusText = speech.errorMessage ?? "Could not start voice capture."
+                lastErrorText = speech.errorMessage ?? "Could not start microphone."
+                statusText = lastErrorText ?? "Could not start microphone."
             }
         }
     }
@@ -467,14 +569,20 @@ final class KestrelPhoneStore: ObservableObject {
         isBusy = true
         controlOwner = .phone
         pendingApproval = nil
-        statusText = "Running: \"\(command)\""
+        lastErrorText = nil
+        lastCompletedSummary = nil
+        activeGoalTitle = command
+        liveSteps = ["Starting..."]
+        statusText = command
         await liveActivity.startOrUpdate(
             taskTitle: command,
             phase: "RUN",
-            currentStep: command,
+            currentStep: "Starting...",
             controlOwner: "phone",
-            macRequired: macRequired,
-            listening: false
+            macRequired: activeProfile?.kind == .kestrelBridge && !runnerOnline,
+            listening: false,
+            modelSummary: activeModelSummary,
+            progress: 0.25
         )
 
         let outcome = await orchestrator.startGoal(
@@ -483,17 +591,29 @@ final class KestrelPhoneStore: ObservableObject {
             token: activeToken,
             macConnected: macRequired
         ) { [weak self] stepText in
-            await MainActor.run {
-                self?.statusText = stepText
+            let progressInfo: (Int, Bool, String)? = await MainActor.run {
+                guard let self else { return nil }
+                self.statusText = stepText
+                if self.liveSteps.last != stepText {
+                    self.liveSteps.append(stepText)
+                    if self.liveSteps.count > 4 {
+                        self.liveSteps.removeFirst(self.liveSteps.count - 4)
+                    }
+                }
+                let needsMac = (self.activeProfile?.kind == .kestrelBridge) && !self.runnerOnline
+                return (self.liveSteps.count, needsMac, self.activeModelSummary)
             }
-            if let self {
+            if let self, let (stepCount, needsMac, modelSummary) = progressInfo {
+                let pct = min(0.92, 0.25 + Double(stepCount) * 0.16)
                 await self.liveActivity.startOrUpdate(
-                    taskTitle: command,
+                    taskTitle: stepText,
                     phase: "RUN",
-                    currentStep: stepText,
+                    currentStep: command,
                     controlOwner: "phone",
-                    macRequired: self.macRequired,
-                    listening: false
+                    macRequired: needsMac,
+                    listening: false,
+                    modelSummary: modelSummary,
+                    progress: pct
                 )
             }
         }
@@ -524,10 +644,14 @@ final class KestrelPhoneStore: ObservableObject {
 
     func stopImmediately(source: String) {
         speech.stopListening()
+        liveVoiceTranscript = ""
+        isHoldingVoice = false
+        voiceCancelArmed = false
         controlOwner = .manual
         pendingApproval = nil
         isBusy = false
-        statusText = "STOPPED immediately (\(source)). Manual control active."
+        lastErrorText = nil
+        statusText = "Stopped (\(source)). Manual control active."
         KestrelDarwinStop.post()
         let profile = activeProfile
         let token = activeToken
@@ -540,6 +664,9 @@ final class KestrelPhoneStore: ObservableObject {
     func handleScenePhase(_ phase: ScenePhase) {
         if phase == .active {
             Task {
+                if !isBusy, !isLoadingModels, activeProfile?.kind == .kestrelBridge {
+                    await refreshModelsForActiveProfile()
+                }
                 await ensureLiveActivityReadyIfForeground()
             }
         } else if phase == .background {
@@ -554,52 +681,66 @@ final class KestrelPhoneStore: ObservableObject {
     private func handleOutcome(_ outcome: OrchestratorOutcome, command: String) async {
         switch outcome {
         case .completed(let summary, let steps, _):
-            let line = "\(summary) (\(steps) step\(steps == 1 ? "" : "s"))"
+            let line = steps > 0 ? "\(summary) · \(steps) step\(steps == 1 ? "" : "s")" : summary
             appendHistory(command: command, status: line)
+            lastCompletedSummary = summary
+            lastErrorText = nil
             statusText = line
             await liveActivity.startOrUpdate(
-                taskTitle: command,
+                taskTitle: summary,
                 phase: "DONE",
-                currentStep: summary,
+                currentStep: line,
                 controlOwner: "phone",
-                macRequired: macRequired,
-                listening: false
+                macRequired: false,
+                listening: false,
+                modelSummary: activeModelSummary,
+                progress: 1.0
             )
         case .awaitingApproval(let req):
             pendingApproval = req
-            statusText = "Affirmative approval required before: \(req.step.action.summaryLabel)"
+            lastErrorText = nil
+            statusText = "Confirm before Kestrel acts"
             await liveActivity.startOrUpdate(
-                taskTitle: command,
-                phase: "ASK",
-                currentStep: "Waiting for your approval",
+                taskTitle: "Confirm \(req.step.action.summaryLabel)?",
+                phase: "CHECK",
+                currentStep: req.binding.content ?? req.step.action.summaryLabel,
                 controlOwner: "phone",
                 macRequired: macRequired,
-                listening: false
+                listening: false,
+                modelSummary: "Screen \(req.binding.observationId) · never auto-approves",
+                progress: 0.85
             )
         case .stopped(let reason):
             appendHistory(command: command, status: reason)
+            lastErrorText = nil
             statusText = reason
             await liveActivity.startOrUpdate(
-                taskTitle: command,
-                phase: "STOP",
+                taskTitle: "Stopped",
+                phase: "PAUSED",
                 currentStep: reason,
                 controlOwner: controlOwner.rawValue,
-                macRequired: macRequired,
-                listening: false
+                macRequired: false,
+                listening: false,
+                modelSummary: activeModelSummary,
+                progress: 0.12
             )
         case .needsHarness(let msg):
+            lastErrorText = msg
             statusText = msg
             showOnboardingSheet = true
         case .failed(let err):
             appendHistory(command: command, status: err)
+            lastErrorText = err
             statusText = err
             await liveActivity.startOrUpdate(
-                taskTitle: command,
-                phase: "ERR",
+                taskTitle: "Paused",
+                phase: "PAUSED",
                 currentStep: err,
                 controlOwner: controlOwner.rawValue,
-                macRequired: macRequired,
-                listening: false
+                macRequired: false,
+                listening: false,
+                modelSummary: activeModelSummary,
+                progress: 0.12
             )
         }
     }
