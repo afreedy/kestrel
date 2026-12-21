@@ -18,8 +18,31 @@ struct KestrelOnboardingSheet: View {
     @State private var manualKind: HarnessKind = .kestrelBridge
     @State private var manualURL = ""
     @State private var manualToken = ""
+    @State private var selectedProvider = "all"
     @State private var manualModel = ""
     @State private var disclosureAccepted = true
+
+    private var availableProviders: [String] {
+        var seen: Set<String> = []
+        var ordered: [String] = []
+        for m in store.discoveredModels {
+            if let p = m.provider?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+                let key = p.lowercased()
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    ordered.append(p)
+                }
+            }
+        }
+        return ordered
+    }
+
+    private var filteredModels: [HarnessModelInfo] {
+        guard selectedProvider != "all" else { return store.discoveredModels }
+        return store.discoveredModels.filter {
+            ($0.provider ?? "").caseInsensitiveCompare(selectedProvider) == .orderedSame
+        }
+    }
 
     @State private var runnerTokenInput = ""
     @State private var runnerSecretInput = ""
@@ -157,12 +180,32 @@ struct KestrelOnboardingSheet: View {
                     Text("Link Any Harness")
                 }
 
-                // 4. Live model picker from the linked harness
+                // 4. Live provider & model picker from the linked harness
                 Section {
-                    if !store.discoveredModels.isEmpty {
+                    if !availableProviders.isEmpty {
+                        Picker("Provider", selection: $selectedProvider) {
+                            Text("All Providers").tag("all")
+                            ForEach(availableProviders, id: \.self) { provider in
+                                Text(provider).tag(provider)
+                            }
+                        }
+                        .onChange(of: selectedProvider) { _, _ in
+                            if !filteredModels.contains(where: { $0.id == manualModel }),
+                               let first = filteredModels.first
+                            {
+                                manualModel = first.id
+                                store.selectModel(first.id)
+                            }
+                        }
+                    }
+                    if !filteredModels.isEmpty {
                         Picker("Model", selection: $manualModel) {
-                            ForEach(store.discoveredModels) { model in
-                                Text(model.displayName).tag(model.id)
+                            ForEach(filteredModels) { model in
+                                if let provider = model.provider, selectedProvider == "all", !provider.isEmpty {
+                                    Text("\(provider) · \(model.displayName)").tag(model.id)
+                                } else {
+                                    Text(model.displayName).tag(model.id)
+                                }
                             }
                         }
                         .onChange(of: manualModel) { _, newVal in
@@ -177,9 +220,9 @@ struct KestrelOnboardingSheet: View {
                             store.selectModel(manualModel)
                         }
                 } header: {
-                    Text("Model (\(store.discoveredModels.count) discovered)")
+                    Text("Provider & Model (\(filteredModels.count) shown)")
                 } footer: {
-                    Text("Pick any model advertised by your linked harness or enter any custom model ID it accepts.")
+                    Text("Pick any provider and model advertised by your linked harness, or enter any custom model ID it accepts.")
                 }
 
                 // 5. Saved harnesses switcher

@@ -151,7 +151,16 @@ def _cmd_harness_bridge(args: argparse.Namespace) -> int:
     import shlex
     from .harness_bridge import HarnessBridgeConfig, HarnessBridgeServer
 
-    models = [{"id": m.strip(), "display_name": m.strip()} for m in (args.models or "").split(",") if m.strip()]
+    models = []
+    for raw_item in (args.models or "").split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            prov, name = item.split(":", 1)
+            models.append({"id": item, "display_name": name.strip() or item, "provider": prov.strip()})
+        else:
+            models.append({"id": item, "display_name": item})
     api_key = os.environ.get(args.upstream_key_env, "") if args.upstream_key_env else ""
     cfg = HarnessBridgeConfig(
         name=args.name,
