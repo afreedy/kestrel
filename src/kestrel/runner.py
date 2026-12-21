@@ -27,7 +27,7 @@ import urllib.request
 from .execution import SingleInputDriverGuard
 
 RUNNER_PROTOCOL_VERSION = "1.0"
-READ_ONLY_RUNNER_METHODS = frozenset({"device_info", "page_source", "find_element", "screenshot", "schema"})
+READ_ONLY_RUNNER_METHODS = frozenset({"device_info", "page_source", "find_element", "screenshot", "schema", "stop"})
 FULL_RUNNER_METHODS = READ_ONLY_RUNNER_METHODS | frozenset({"tap", "tap_points", "type", "swipe", "home", "launch"})
 
 SETUP_LIMITATIONS = (
@@ -187,7 +187,8 @@ class KestrelRunnerClient:
 
     def _rpc_post(self, method: str, params: dict[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
         self._check_auth(method)
-        if method in ("tap", "tap_points", "type", "swipe") and self.input_guard is not None:
+        is_input = method in ("tap", "tap_points", "type", "swipe")
+        if is_input and self.input_guard is not None:
             # Never replay an uncertain HID touch through a second input driver.
             self.input_guard.begin_touch("kestrel_runner")
         self._req_id += 1
@@ -206,9 +207,20 @@ class KestrelRunnerClient:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_obj = json.loads(raw_err).get("error", {})
+                raise RunnerError(str(err_obj.get("code", f"http_{exc.code}")), str(err_obj.get("message", raw_err))) from exc
+            except ValueError:
+                raise RunnerError(f"http_{exc.code}", raw_err or f"HTTP {exc.code}") from exc
         except urllib.error.URLError as exc:
+            if is_input and self.input_guard is not None and isinstance(exc.reason, TimeoutError):
+                self.input_guard.mark_touch_uncertain()
             raise RunnerError("unreachable", f"Kestrel runner unreachable at {self.host}:{self.port}: {exc.reason}") from exc
         except TimeoutError as exc:
+            if is_input and self.input_guard is not None:
+                self.input_guard.mark_touch_uncertain()
             raise RunnerError("timeout", f"Runner RPC {method} timed out; do not replay uncertain input") from exc
         if isinstance(parsed, dict) and parsed.get("error"):
             err = parsed["error"]
@@ -263,6 +275,77 @@ class KestrelRunnerClient:
 
     def screenshot(self, *, timeout: float = 5.0) -> dict[str, Any]:
         return self._rpc_post("screenshot", {}, timeout=timeout)
+
+    def tap(
+        self,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        label: str | None = None,
+        identifier: str | None = None,
+        timeout: float = 6.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if x is not None and y is not None:
+            params["x"] = float(x)
+            params["y"] = float(y)
+        if label:
+            params["label"] = label
+        if identifier:
+            params["identifier"] = identifier
+        if not params:
+            raise ValueError("tap requires (x, y) or label/identifier")
+        return self._rpc_post("tap", params, timeout=timeout)
+
+    def tap_points(self, points: list[dict[str, Any]], *, timeout: float = 10.0) -> dict[str, Any]:
+        if not points:
+            raise ValueError("tap_points requires a non-empty points list")
+        if len(points) > 32:
+            raise ValueError("tap_points is bounded to at most 32 points per batch")
+        return self._rpc_post("tap_points", {"points": points}, timeout=timeout)
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        clear: bool = False,
+        submit: bool = False,
+        timeout: float = 6.0,
+    ) -> dict[str, Any]:
+        return self._rpc_post("type", {"text": text, "clear": bool(clear), "submit": bool(submit)}, timeout=timeout)
+
+    def swipe(
+        self,
+        x: float,
+        y: float,
+        to_x: float,
+        to_y: float,
+        *,
+        duration_ms: int = 250,
+        timeout: float = 6.0,
+    ) -> dict[str, Any]:
+        return self._rpc_post(
+            "swipe",
+            {
+                "x": float(x),
+                "y": float(y),
+                "to_x": float(to_x),
+                "to_y": float(to_y),
+                "duration_ms": max(50, min(int(duration_ms), 3000)),
+            },
+            timeout=timeout,
+        )
+
+    def home(self, *, timeout: float = 4.0) -> dict[str, Any]:
+        return self._rpc_post("home", {}, timeout=timeout)
+
+    def launch(self, bundle_id: str, *, timeout: float = 8.0) -> dict[str, Any]:
+        if not bundle_id:
+            raise ValueError("launch requires non-empty bundle_id")
+        return self._rpc_post("launch", {"bundle_id": bundle_id}, timeout=timeout)
+
+    def stop(self, *, timeout: float = 2.0) -> dict[str, Any]:
+        return self._rpc_post("stop", {}, timeout=timeout)
 
 
 def diagnose_runner_setup(*, host: str = "127.0.0.1", port: int = 8200) -> dict[str, Any]:
