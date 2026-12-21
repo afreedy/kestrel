@@ -44,6 +44,8 @@ targets:
         NSLocalNetworkUsageDescription: "Used to discover and connect to your linked Kestrel harness on the local network."
         NSBonjourServices:
           - "_kestrel-harness._tcp"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         CFBundleURLTypes:
           - CFBundleURLName: "dev.kestrel.link"
             CFBundleURLSchemes:

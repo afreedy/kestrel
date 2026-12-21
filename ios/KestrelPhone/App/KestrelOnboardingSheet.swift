@@ -330,6 +330,9 @@ struct KestrelOnboardingSheet: View {
                 runnerSecretInput = store.runnerSecret
                 store.bonjour.start()
             }
+            .onChange(of: store.activeProfile) { _, _ in
+                syncFieldsFromActive()
+            }
             .onDisappear {
                 store.bonjour.stop()
             }
