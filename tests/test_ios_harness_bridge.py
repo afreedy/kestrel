@@ -110,8 +110,7 @@ class TestIosHarnessBridgeAndSetup(unittest.TestCase):
 
     def test_ios_setup_diagnostics_and_dry_run_never_leak_personal_info(self):
         prefix = derive_bundle_prefix("TEAM123456")
-        self.assertTrue(prefix.startswith("dev.kestrel."))
-        self.assertEqual(len(prefix), len("dev.kestrel.") + 10)
+        self.assertEqual(prefix, "dev.kestrel.team123456")
 
         diag = diagnose_ios_setup()
         self.assertTrue(diag["optional"])

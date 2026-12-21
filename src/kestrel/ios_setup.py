@@ -58,31 +58,40 @@ def _count_signing_identities() -> int:
 
 
 def _detect_local_team_id() -> str | None:
-    """Resolve an Apple Development team ID locally at runtime without ever printing or storing personal info."""
+    """Resolve an Apple Development Team ID (certificate OU field) locally at runtime."""
     env_team = os.environ.get("KESTREL_DEVELOPMENT_TEAM", "").strip()
     if env_team:
         return env_team
-    if not shutil.which("security"):
-        return None
-    try:
-        proc = subprocess.run(
-            ["security", "find-identity", "-v", "-p", "codesigning"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        for line in proc.stdout.splitlines():
-            if "Apple Development:" in line:
-                m = re.search(r"\(([A-Z0-9]{10})\)", line)
+    if shutil.which("security") and shutil.which("openssl"):
+        try:
+            pem = subprocess.run(
+                ["security", "find-certificate", "-c", "Apple Development", "-p"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if pem.returncode == 0 and "BEGIN CERTIFICATE" in pem.stdout:
+                subj = subprocess.run(
+                    ["openssl", "x509", "-noout", "-subject"],
+                    input=pem.stdout,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                m = re.search(r"\bOU\s*=\s*([A-Z0-9]{10})\b", subj.stdout)
                 if m:
                     return m.group(1)
-    except Exception:
-        pass
+        except Exception:
+            pass
     return None
 
 
 def derive_bundle_prefix(team_id: str) -> str:
+    clean = re.sub(r"[^a-z0-9]", "", team_id.lower())
+    if len(clean) >= 6:
+        return f"dev.kestrel.{clean[:12]}"
     digest = hashlib.sha256(f"kestrel-ios-{team_id}".encode("utf-8")).hexdigest()[:10]
     return f"dev.kestrel.{digest}"
 
@@ -273,7 +282,10 @@ def build_and_install_ios_app(
     ]
     built = subprocess.run(build_cmd, cwd=resolved_ios, capture_output=True, text=True, check=False)
     if built.returncode != 0:
-        return {"ok": False, "status": "build_failed", "error": (built.stderr or built.stdout).strip()[-600:]}
+        combined = (built.stdout or "") + "\n" + (built.stderr or "")
+        err_lines = [ln.strip() for ln in combined.splitlines() if ": error:" in ln or "error:" in ln]
+        summary = "\n".join(err_lines[:6]) if err_lines else combined.strip()[-600:]
+        return {"ok": False, "status": "build_failed", "error": summary}
 
     app_path = derived / "Build" / "Products" / "Debug-iphoneos" / "KestrelPhoneApp.app"
     if not app_path.is_dir():
