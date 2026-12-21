@@ -11,7 +11,7 @@ from .screen import region_p90_diff
 
 PORTRAIT_W, PORTRAIT_H = DEFAULT_GEOMETRY.size
 REGIONS = DEFAULT_GEOMETRY.regions
-_PREFIX_RE = re.compile(r"^(?:[Qq•·✓✔›‹←→]\s+|[-–—]\s+)")
+_PREFIX_RE = re.compile(r"^(?:[Qq•·✓✔›‹←→]\s+|[-–—+]\s+)")
 _SUFFIX_RE = re.compile(r"(?:\s*[›»…]|\.{2,})$")
 _PATCH_RADIUS_PT = 26
 
@@ -135,10 +135,12 @@ def find_text_lines(screen, needle, region=None):
     if not nf:
         return "none", []
 
+    # Agents often copy OCR text with its truncation dots, so trim the needle the same way.
+    trimmed = _SUFFIX_RE.sub("", nf).strip() or nf
     exact_or_norm = [
         line
         for line in lines
-        if line.text.strip().casefold() == nf or _normalize_line(line.text, nf) == nf
+        if line.text.strip().casefold() == nf or _normalize_line(line.text, nf) in (nf, trimmed)
     ]
     if exact_or_norm:
         all_exact = all(line.text.strip().casefold() == nf for line in exact_or_norm)

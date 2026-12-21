@@ -4,6 +4,7 @@ from kestrel import readback
 from kestrel.config import ASSISTANT_GUARD, needs_review
 from kestrel.readback import field_matches
 from kestrel.screen import Line, Screen
+from kestrel.targeting import find_text_lines
 from kestrel.validator import simplify, validate
 
 BASE = {"op": "prepare_message", "frame": "f1", "text": "Hi there",
@@ -64,6 +65,11 @@ class AssistantSendTests(unittest.TestCase):
                                                  "Just checking that the composer clears."}
         self.assertTrue(field_matches(s, a, (133, 851)))
         self.assertFalse(field_matches(s, dict(a, text="needed. Just checking"), (133, 851)))
+
+    def test_copied_truncated_placeholder_matches(self):
+        s = Screen(None, (Line("- Second Kestrel send test from Pico,....", (60, 840, 340, 862), 1),))
+        tier, hits = find_text_lines(s, "Second Kestrel send test from Pico,...")
+        self.assertEqual((tier, len(hits)), ("ocr_normalized", 1))
 
     def test_box_hint_keeps_full_width(self):
         with self.assertRaises(ValueError) as caught:
