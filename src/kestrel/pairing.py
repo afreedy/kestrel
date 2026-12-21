@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .geometry import ScreenGeometry
-from .state import clear_paired_device, device_lock, read_device_record, save_paired_device
+from .state import DEVICE_FILE, state_root, clear_paired_device, device_lock, read_device_record, save_paired_device
 
 
 @dataclass(frozen=True)
@@ -41,10 +41,10 @@ async def _default_list_usb() -> list[USBDeviceSummary]:
 async def _default_lockdown_pair(udid: str) -> dict:
     from pymobiledevice3.lockdown import create_using_usbmux
 
-    lockdown = await create_using_usbmux(serial=udid, autopair=True)
+    lockdown = await create_using_usbmux(serial=udid, connection_type="USB", autopair=True, pair_timeout=30)
     try:
         vals = getattr(lockdown, "all_values", {}) or {}
-        dev_mode = getattr(lockdown, "developer_mode_status", None)
+        dev_mode = await lockdown.get_developer_mode_status()
         return {
             "udid": udid,
             "name": vals.get("DeviceName"),
@@ -82,6 +82,7 @@ async def pair_device(
     *,
     udid: str | None = None,
     verify_display: bool = True,
+    first_only: bool = False,
     list_usb: Callable | None = None,
     lockdown_pair: Callable | None = None,
     probe_display: Callable | None = None,
@@ -98,6 +99,8 @@ async def pair_device(
             error="no_usb_device",
             remediation="Connect one iPhone over USB, unlock it, and tap Trust This Computer.",
         )
+    if first_only and len(devices) != 1:
+        return PairingOutcome(ok=False, error="multiple_usb_devices")
     if udid:
         matches = [d for d in devices if d.udid == udid]
         if not matches:
@@ -118,6 +121,8 @@ async def pair_device(
 
     try:
         with device_lock():
+            if first_only and (state_root() / DEVICE_FILE).exists():
+                return PairingOutcome(ok=False, error="pairing_changed")
             meta = await pair_fn(chosen.udid)
             geometry: ScreenGeometry | None = None
             display_warning: str | None = None

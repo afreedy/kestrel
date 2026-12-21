@@ -24,6 +24,8 @@ def quoted(value):
 
 def card(record):
     title = {
+        "enable_wifi": "Enable wireless connections?",
+        "pair_device": "Pair this iPhone with Kestrel?",
         "verified_field_commit": "Confirm a tap beside a text field",
         "consequential_control": "Confirm a tap",
         "strict_tap_review": "Confirm a restricted tap",
@@ -42,7 +44,12 @@ def card(record):
         rows.append("Target: " + quoted(record.target))
     if record.content is not None:
         rows.append("Content: " + quoted(record.content))
-    rows.append("Check the actual app and destination on your iPhone. Only approve this request once.")
+    if record.reason == "enable_wifi":
+        rows.append("Keep USB connected while the setting is checked. You can turn this off in Finder.")
+    elif record.reason == "pair_device":
+        rows.append("Only approve if the phone connected by USB is yours. No screen image is taken during pairing.")
+    else:
+        rows.append("Check the actual app and destination on your iPhone. Only approve this request once.")
     return "\n\n".join(rows)
 
 

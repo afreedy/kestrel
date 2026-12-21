@@ -81,6 +81,7 @@ SOURCES = (
     "cli.py",
     "consent.py",
     "setup.py",
+    "onboarding.py",
     "native/PhoneStream.swift",
 )
 

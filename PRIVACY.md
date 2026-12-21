@@ -12,6 +12,10 @@ The MCP client receives screenshots and recognized text. Its provider may proces
 - **Cached installed app list.** Stored in `~/.local/share/kestrel/apps-cache.json` (`0600`) to avoid repeated device listings.
 - **Navigation recipes and verification hints.** Stored in `~/Library/Application Support/Kestrel/` (or `$KESTREL_DATA_DIR`) as local SQLite databases (`recipes.sqlite3`, `verification.sqlite3`). Neither stores screenshots, passwords, or consequential actions.
 
+## Agent setup
+
+The agent installer writes the selected client’s user settings. It checks the Mac offline. The MCP setup operation can pair one USB phone and returns the next step without sending an image, pairing keys or device identifier to the agent. The separate observation sends a screenshot and recognized text to the client. Optional wireless setup changes a persistent device setting. To turn it off, connect by USB, clear **Show this iPhone when on Wi-Fi** in Finder and click **Apply**.
+
 ## Clipboard use
 
 In Mac and client modes, Kestrel asks once per request before using the iPhone

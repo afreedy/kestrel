@@ -213,13 +213,8 @@ async def _check_usb_and_tunnel(udid: str | None) -> tuple[CheckResult, CheckRes
 
     dev_mode = None
     try:
-        lockdown = await create_using_usbmux(serial=serial, autopair=False)
-        dev_mode = getattr(lockdown, "developer_mode_status", None)
-        close = getattr(lockdown, "close", None)
-        if callable(close):
-            res = close()
-            if asyncio.iscoroutine(res):
-                await res
+        async with await create_using_usbmux(serial=serial, connection_type="USB", autopair=False) as lockdown:
+            dev_mode = await lockdown.get_developer_mode_status()
     except Exception as exc:
         return (
             CheckResult(
@@ -238,6 +233,7 @@ async def _check_usb_and_tunnel(udid: str | None) -> tuple[CheckResult, CheckRes
                 "fail",
                 "Developer Mode is disabled on the connected iPhone.",
                 remediation="Enable Settings > Privacy & Security > Developer Mode and reboot the iPhone.",
+                details={"developer_mode": False},
             ),
             CheckResult("coredevice_tunnel", "skip", "Skipped tunnel check (Developer Mode off)."),
         )

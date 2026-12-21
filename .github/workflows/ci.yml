@@ -38,6 +38,7 @@ jobs:
       - name: Check setup and MCP form denial without a device
         run: |
           kestrel setup --dry-run --client manual --approvals mac
+          kestrel setup --agent --dry-run --client codex </dev/null | python -m json.tool
           python scripts/check_client_approval.py
 
       - name: Build native capture helper

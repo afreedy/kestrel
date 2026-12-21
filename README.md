@@ -2,7 +2,23 @@
 
 Control a real iPhone from your MCP client. Kestrel runs on an Apple Silicon Mac and connects to one paired iPhone over USB or Wi-Fi. Your agent can read the screen, open apps, type and check what happened after each action.
 
-**Developer alpha** · [Install](#install) · [Connect your client](#connect-your-client) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
+**Developer alpha** · [Manual install](#install) · [Connect your client](#connect-your-client) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
+
+## Ask your agent to set it up
+
+Paste this into Codex, Claude Code, Cursor or another local agent on your Apple Silicon Mac.
+
+```text
+Set up Kestrel for this client using
+https://github.com/afreedy/kestrel/blob/main/INSTALL.md
+Connect my iPhone over USB and help me verify it in Clock.
+```
+
+Your agent installs Kestrel and connects it to the client. Have a USB cable handy. You'll handle Trust, unlocking and any Developer Mode prompts. Your client may need a restart before it can see the new tool.
+
+Want wireless control too? Add “Enable Wi-Fi and verify it with the cable unplugged.” Kestrel can request the setting over USB and guide you through Finder if needed.
+
+[Agent installation guide](INSTALL.md) · [Manual setup](#install)
 
 ## Watch Kestrel on an iPhone
 
@@ -21,7 +37,7 @@ Select a title to download the full MP4. The clips are edited for length.
 
 ## Install
 
-You'll need an Apple Silicon Mac, Python 3.12, Xcode Command Line Tools and an iPhone with Developer Mode enabled. Unlock the phone, connect it by USB and accept the trust prompts.
+Prefer the interactive terminal wizard? You'll need an Apple Silicon Mac, Python 3.12, Xcode Command Line Tools and an iPhone with Developer Mode enabled. Unlock the phone, connect it by USB and accept the trust prompts.
 
 ```bash
 git clone https://github.com/afreedy/kestrel.git

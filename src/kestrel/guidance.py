@@ -11,7 +11,7 @@ START = (
     "Stop at the first choice. Reuse the session and latest frame. Use label for taps and type(label,text) to focus and type together. "
     "Check step results and the final image. Never replay completed or uncertain input. "
     "Keep sends, purchases and deletions separate. Verify the target and user authorization. "
-    "Hand authentication to the owner. Use close=true on the last call."
+    "Hand authentication to the owner. Use close=true on the last call. Only for onboarding, use op=setup."
 )
 
 POLICIES = {
@@ -29,6 +29,8 @@ For an existing draft use prepare_message(frame,recipient,text,field_box,x,y) wi
 Use inspect for rows, switches or crops, routine for guarded reading, and sample with capture=still in a fresh session for playback. Avoid live video during calls. After disconnect observe before input. Use op=close if still open when done. op=help has examples, recovery and approval diagnostics."""
 
 TIPS = {
+    "setup": "Only for requested onboarding or missing pairing, call op=setup. Present the next owner step and wait for handback. "
+             "Never loop or retry a denial. Verify with a permitted observe, close=true and an image on the expected transport.",
     "navigation": "A one-step batch is valid. Allow up to 32 actions including repeated swipes. The default budget is 12 seconds after connection. Set budget_ms up to 25000 for longer predictable paths. "
                   "Use anticipate=true for predictable next labels, any_of for alternative outcomes and wait_for for delayed text. "
                   "Reuse matching recipes only after checking the screen and supplying required_inputs for this task.",

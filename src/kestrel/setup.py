@@ -1,4 +1,4 @@
-"""Interactive first run. No phone input or persistent service."""
+"""Agent and interactive setup for a local MCP client."""
 
 import asyncio
 import json
@@ -29,7 +29,7 @@ def server_command(approvals):
     return [*cmd, "mcp", "--approvals", approvals]
 
 
-def configure(client, cmd, dry_run=False):
+def configure(client, cmd, dry_run=False, *, agent=False):
     entry = {"command": cmd[0], "args": cmd[1:]}
     snippet = json.dumps({"mcpServers": {"kestrel": entry}}, indent=2)
     if client == "manual":
@@ -37,8 +37,9 @@ def configure(client, cmd, dry_run=False):
         return False
     if client == "cursor":
         path = Path.home() / ".cursor" / "mcp.json"
-        print(f"Cursor · {path}\n{snippet}")
-        if dry_run or not yes("Add Kestrel to Cursor for this user?"):
+        if not agent:
+            print(f"Cursor · {path}\n{snippet}")
+        if dry_run or (not agent and not yes("Add Kestrel to Cursor for this user?")):
             return False
         if path.is_symlink():
             raise ValueError("Cursor settings are symlinked. Use manual setup.")
@@ -49,7 +50,8 @@ def configure(client, cmd, dry_run=False):
         servers = data["mcpServers"]
         if "kestrel" in servers:
             if servers["kestrel"] == entry:
-                print("Cursor already has this configuration.")
+                if not agent:
+                    print("Cursor already has this configuration.")
                 return True
             raise ValueError("Cursor already has a different kestrel entry. Review it manually.")
         servers["kestrel"] = entry
@@ -69,22 +71,70 @@ def configure(client, cmd, dry_run=False):
     if client == "claude":
         args += ["--scope", "user", "--transport", "stdio"]
     args += ["kestrel", "--", *cmd]
-    print(shlex.join(args))
-    if dry_run or not yes(f"Register this server in your {client} user settings?"):
+    if not agent:
+        print(shlex.join(args))
+    if dry_run or (not agent and not yes(f"Register this server in your {client} user settings?")):
         return False
     if not shutil.which(client):
         raise ValueError(f"Cannot find {client} on PATH. Install its CLI or use manual setup.")
+    if client == "claude":
+        path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+        if path.exists():
+            existing = json.loads(path.read_text()).get("mcpServers", {})
+            if "kestrel" in existing:
+                saved = existing["kestrel"]
+                if isinstance(saved, dict) and all(saved.get(k) == v for k, v in entry.items()):
+                    return True
+                raise ValueError("Claude already has a different kestrel entry. Review it before replacing it.")
     if client == "codex":
         path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
         if path.exists():
             existing = tomllib.loads(path.read_text()).get("mcp_servers", {})
             if "kestrel" in existing:
                 if existing["kestrel"] == entry:
-                    print("Codex already has this configuration.")
+                    if not agent:
+                        print("Codex already has this configuration.")
                     return True
                 raise ValueError("Codex already has a kestrel entry. Review it with codex mcp get kestrel.")
-    subprocess.run(args, check=True)
+    subprocess.run(args, check=True, capture_output=agent, stdin=subprocess.DEVNULL if agent else None, timeout=45)
     return True
+
+
+def register_agent(args):
+    """Register the caller only. The connected agent handles phone setup over MCP."""
+    mode = args.approvals or "mac"
+    if mode == "none" and not args.dry_run:
+        raise ValueError("Agent installation defaults to Mac approval. The owner can opt out in interactive setup.")
+    if not args.client:
+        raise ValueError("Specify the calling client with --client codex, claude, cursor or manual.")
+    cmd = server_command(mode)
+    result = {"client": args.client, "approvals": mode, "registered": False,
+              "server": {"command": cmd[0], "args": cmd[1:]}}
+    if args.dry_run:
+        return dict(result, status="preview")
+    report = asyncio.run(run_doctor(offline=True))
+    failed = [c["name"] for c in report["checks"] if c["status"] == "fail"]
+    if failed:
+        return dict(result, status="host_check_failed", checks=failed,
+                    next="Resolve the failed Mac checks with kestrel doctor --offline before registering.")
+    if args.client == "manual":
+        return dict(result, status="registration_required",
+                    next="Add server as kestrel using your client's local stdio configuration. Preserve existing servers.")
+    result["registered"] = configure(args.client, cmd, agent=True)
+    return dict(result, status="registered", next_call={"op": "setup"},
+                next="Refresh MCP tools or restart the client if needed. Call kestrel with op=setup. Phone access is unverified.")
+
+
+def agent_setup(args):
+    try:
+        result = register_agent(args)
+    except subprocess.SubprocessError:
+        result = {"status": "registration_unverified",
+                  "next": "Check the client's existing kestrel entry before retrying registration."}
+    except (OSError, ValueError, RuntimeError) as exc:
+        result = {"status": "blocked", "next": str(exc)}
+    print(json.dumps(result))
+    return int(result["status"] in {"blocked", "host_check_failed", "registration_unverified"})
 
 
 def check_host(offline):
@@ -144,6 +194,8 @@ def setup_wifi():
 
 
 def setup(args):
+    if getattr(args, "agent", False):
+        return agent_setup(args)
     print("Kestrel  /  iPhone setup")
     try:
         if not args.dry_run:

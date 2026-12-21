@@ -71,7 +71,7 @@ def result_content(payload: dict, images: list[str] | None = None, *, is_error: 
 
 def interruptible(args: dict) -> bool:
     return ("steps" in args and "op" not in args) or args.get("op") in (
-        "read_clipboard", "tap", "type", "control", "launch", "verified_tap", "verify_field", "prepare_message",
+        "setup", "read_clipboard", "tap", "type", "control", "launch", "verified_tap", "verify_field", "prepare_message",
         "select",
         "search",
         "read_list",
@@ -246,6 +246,16 @@ class MCPServer:
             return result_content({"error": str(exc), "executed": False})
 
         try:
+            if args["op"] == "setup":
+                from .onboarding import run_onboarding
+                if self.worker.proc is not None:
+                    return result_content({"status": "session_open", "verified": False,
+                                           "next": "Finish the current task and close the session before setup."})
+                ident = params.get("_batch_id")
+                def cancelled():
+                    marker = self.interrupts.get_marker(str(ident))
+                    return marker is None or not marker.exists()
+                return result_content(run_onboarding(self.confirm, cancelled, args.get("enable_wifi", False)))
             if args["op"] == "inspect_failure":
                 return result_content({"last_device_failure": self.last_failure or None, "build": BUILD})
             if args["op"] == "help":
@@ -393,6 +403,9 @@ class MCPServer:
             "wifi_unavailable": TIPS["wifi"],
             "screen_capture_unavailable": "The Mac lost the phone screen. Ask the owner to unplug and replug the USB cable, then observe again. Nothing was done.",
         }.get(data.get("error"))
+        if data.get("error") == "Missing paired iPhone identity":
+            data.update(executed=False, next_call={"op": "setup"},
+                        recovery="No phone is paired. Offer first-time setup through op=setup. Do not repeat the original action.")
         if owner_step and not data.get("uncertain") and not data.get("executed_steps"):
             data.update(executed=False, recovery=owner_step, owner_action_required=True)
         if data.get("error"):

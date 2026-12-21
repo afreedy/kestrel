@@ -98,6 +98,7 @@ def validate_schema(value, schema: dict, path: str = "$") -> None:
 
 
 OPS = (
+    "setup",
     "prepare_message",
     "verify_field",
     "verified_tap",
@@ -312,7 +313,8 @@ STEP_SCHEMA = obj({"op": string(enum=[*STEP_OPS, "wait_for"]), **COMMON_PROPS}, 
 
 SCHEMA = obj(
     {
-        "op": string("Default to batch for the longest predictable path. Keep consequential actions separate.", enum=list(OPS)),
+        "op": string("Default to batch for the longest predictable path. Keep consequential actions separate. setup pairs or checks a phone during onboarding only.", enum=list(OPS)),
+        "enable_wifi": {**BOOL, "description": "setup only. Enable persistent wireless connections over USB if explicitly requested."},
         "recipient": string("prepare_message only. Exact visible recipient, excluding the mute icon."),
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
@@ -473,6 +475,10 @@ def validate_box(key: str, box: list[int] | tuple[int, int, int, int], geometry:
 
 def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
     validate_schema(args, SCHEMA)
+    if args["op"] == "setup":
+        if set(args) - {"op", "enable_wifi"}:
+            raise ValueError("setup only accepts enable_wifi")
+        return
     if "inputs" in args:
         return validate(bind(args), geometry=geometry)
     if args["op"] == "prepare_message":

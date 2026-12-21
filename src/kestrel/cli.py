@@ -155,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .setup import CLIENTS, setup
     wizard = sub.add_parser("setup", help="Pair, check capture and connect an MCP client.")
+    wizard.add_argument("--agent", action="store_true", help="Register --client noninteractively and return JSON. Continue pairing through MCP.")
     wizard.add_argument("--client", choices=CLIENTS)
     wizard.add_argument("--approvals", choices=APPROVAL_MODES)
     wizard.add_argument("--dry-run", action="store_true", help="Preview client registration without accessing your phone.")

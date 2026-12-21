@@ -34,6 +34,7 @@ def main():
         tools = read()["result"]["tools"]
         assert [tool["name"] for tool in tools] == ["kestrel"]
         assert "type(label,text)" in tools[0]["description"]
+        assert "setup" in tools[0]["inputSchema"]["properties"]["op"]["enum"]
         send(id=4, method="tools/call", params={"name": "kestrel", "arguments": {"op": "help"}})
         help_data = json.loads(read()["result"]["content"][0]["text"])
         assert help_data["guide"] == tools[0]["description"]

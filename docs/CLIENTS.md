@@ -1,6 +1,6 @@
 # Connect Kestrel
 
-Run `./install.sh` from the checkout on your Mac. To repeat setup later, use `.venv/bin/kestrel setup`. The phone check asks before observing a single screen. Choose a screen without personal information.
+Start with [agent setup](../INSTALL.md). To run the wizard yourself, run `./install.sh` from the checkout on your Mac. To repeat setup later, use `.venv/bin/kestrel setup`. The phone check asks before observing a single screen. Choose a screen without personal information.
 
 | Client | How setup registers Kestrel | Removal |
 | --- | --- | --- |
