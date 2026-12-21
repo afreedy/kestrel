@@ -688,6 +688,9 @@ class Session:
             if target.op == "type" and res.method == "ocr_substring":
                 state["miss"] = Miss("exact_field_required")
                 return None
+            if target.op == "tap" and not scope and readback.composer_send(screen, res.point):
+                state["miss"] = Miss("message_verification_required")
+                raise GuardMiss("message_verification_required")
             if not target.strict and _is_consequential(screen, res):
                 state["miss"] = Miss("separate_authorization_required")
                 raise GuardMiss("separate_authorization_required")

@@ -115,6 +115,39 @@ def _mute_icon(screen, line):
     return False
 
 
+def _header_chevron(screen, line):
+    """Require a separated, dimmer, narrow right-facing stroke beside the name."""
+    left, top, right, bottom = map(round, line.box)
+    if screen.frame is None or right - left < 24 or not 11 <= bottom - top <= 19:
+        return False
+    patch = screen.image.crop((left, top - 4, right + 2, bottom + 4)).convert("L")
+    width, height = patch.size
+    # Allow OCR to include a few points of padding after the icon.
+    for tip in range(width - 2, width - 7, -1):
+        for mid in range(height // 2 - 3, height // 2 + 4):
+            if mid < 5 or mid + 5 >= height:
+                continue
+            bg = patch.getpixel((tip - 8, mid))
+            name = patch.crop((0, 0, tip - 8, height))
+            low, high = name.getextrema()
+            contrast = max(high - bg, bg - low)
+            if contrast < 80:
+                continue
+
+            def delta(x, y):
+                return abs(patch.getpixel((x, y)) - bg)
+
+            if any(delta(x, mid + dy) > 24 for x in (tip - 8, tip - 7) for dy in range(-5, 6)):
+                continue
+            if any(delta(tip - 4, mid + dy) >= 24 for dy in (-1, 0, 1)):
+                continue
+            stroke = [max(delta(tip - abs(dy) + dx, mid + dy) for dx in (-1, 0, 1))
+                      for dy in range(-4, 5)]
+            if min(stroke) >= 26 and max(stroke) <= contrast * 0.8:
+                return True
+    return False
+
+
 def header_anchor(screen, a):
     region = a.get("context_box", resolve_geometry(screen).full_region)
     name = a["guard"]
@@ -123,6 +156,9 @@ def header_anchor(screen, a):
         text = line.text.strip()
         if (header_scope(screen, a) and text.endswith((" x", " *"))
                 and text in (name, name + " x", name + " *") and _mute_icon(screen, line)):
+            text = text[:-2]
+        if (header_scope(screen, a) and text.endswith((" ›", " >"))
+                and text in (name, name + " ›", name + " >") and _header_chevron(screen, line)):
             text = text[:-2]
         if text == name:
             candidates.append(line)
@@ -148,6 +184,33 @@ def stable_header(previous, current, a):
     old, new = (s.image.crop(region).convert("RGB") for s in (previous, current))
     diff = ImageChops.difference(old, new)
     return all(sum(channel.histogram()[48:]) <= 8 for channel in diff.split())
+
+
+def composer_send(screen, point):
+    """Recognize a trailing Send label or contrasting icon beside a visible draft."""
+    x, y = map(round, point)
+    geom = resolve_geometry(screen)
+    if x < geom.width - 80 or y < geom.height * 0.5:
+        return False
+    rows = [line for line in screen.lines if abs(line.center[1] - y) <= 20]
+    if not any(line.box[2] <= x - 12 and line.text.strip() for line in rows):
+        return False
+    if any(line.text.strip().casefold() == "send" and line.box[0] - 8 <= x <= line.box[2] + 8
+           for line in rows):
+        return True
+    if not geom.contains_point(x, y, margin=16) or screen.frame is None:
+        return False
+    # The icon sits on a solid button. Sample both sides outside the arrow.
+    patch = screen.image.crop((x - 16, y - 26, x + 16, y + 26)).convert("RGB")
+    left, right = (patch.getpixel((i, 26)) for i in (1, 30))
+    if any(abs(a - b) > 40 for a, b in zip(left, right)):
+        return False
+    for row in (1, 50):
+        outside = patch.getpixel((16, row))
+        if max(abs(a - b) for a, b in zip(left, outside)) < 48:
+            return False
+    low, high = patch.crop((6, 18, 26, 34)).convert("L").getextrema()
+    return high - low >= 80
 
 
 def protected_target(previous, current, a):
@@ -220,6 +283,7 @@ RECOVERY = {
     "the field; do not retype.",
     "elsewhere": "The value is on screen away from the field, so the layout moved. Inspect before "
     "acting; do not retype.",
+    "partial": "Only part of the intended text is visible. Do not send or append. Inspect the whole draft before replacing it.",
     "absent": "The value is not visible. Check focus in the returned frame before typing once more.",
 }
 
@@ -271,6 +335,12 @@ def diagnose(before, after, a, point):
             "at": [round(v) for v in line.center],
             "confidence": None if line.confidence is None else round(line.confidence, 2),
         }
+    for line in after.lines:
+        value = line.text.strip()
+        if (value and abs(line.center[1] - y) <= 48
+                and (x is None or line.box[0] - 64 <= x <= line.box[2] + 64)
+                and (text.startswith(value) or text.endswith(value))):
+            return {"status": "partial"}
     near = []
     for line in after.lines:
         if abs(line.center[1] - y) > 80:

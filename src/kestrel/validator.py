@@ -315,7 +315,7 @@ SCHEMA = obj(
     {
         "op": string("Default to batch for the longest predictable path. Keep consequential actions separate. setup pairs or checks a phone during onboarding only.", enum=list(OPS)),
         "enable_wifi": {**BOOL, "description": "setup only. Enable persistent wireless connections over USB if explicitly requested."},
-        "recipient": string("prepare_message only. Exact visible recipient, excluding the mute icon."),
+        "recipient": string("prepare_message only. Exact visible recipient, excluding mute icons and navigation chevrons."),
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
         "capture": string("Omit for default Mirror video on USB and Wi-Fi. Use still at session start for camera, microphone, playback or call tasks, because Mirror blocks the camera and microphone.", enum=["video", "still"]),
