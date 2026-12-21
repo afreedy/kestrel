@@ -21,7 +21,11 @@ Choose a mode during setup. For an existing installation, update the server argu
 | `client` | Your MCP client handles a form, with Mac fallback if forms are unavailable. |
 | `none` | Kestrel grants each action automatically, including messages, purchases, deletions and clipboard access. |
 
-To disable Kestrel prompts for a trusted client, set its server arguments to `["mcp", "--approvals", "none"]`. This applies to **every task and session** using that configuration. Restore `mac` and restart to turn prompts back on. The client may still require its own confirmations. Full access in the client never changes Kestrel’s startup mode.
+### Full access
+
+Run `kestrel mcp --full-access` or set the server arguments to `["mcp", "--full-access"]` for a trusted client. To save this choice during registration, use `kestrel setup --full-access`. Setup writes the equivalent `--approvals none`. Check that `op=help` reports `approval_route` as `none`.
+
+Kestrel will skip every approval dialog, even for clipboard access, sends, purchases and deletions. This applies to **every task and session** using that configuration. Restore `mac` and restart to turn prompts back on. The client may still require its own confirmations. Full access in the client never changes Kestrel’s startup mode.
 
 Call `kestrel` with `{"op":"help"}` on the same connection to check `approvals` (configured mode), `approval_route` (actual handler) and `last_form_result`. An unchecked box, malformed answer, client error, decline, cancellation or timeout blocks the action. No form content is stored in this diagnostic.
 

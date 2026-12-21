@@ -135,3 +135,22 @@ class PromptFree(unittest.TestCase):
         self.assertEqual(server.approval_route(), "mac")
         server.client_approval.negotiate({"capabilities": {"elicitation": {"form": {}}}})
         self.assertEqual(server.approval_route(), "client")
+
+
+class FullAccessCLI(unittest.TestCase):
+    def test_launch_and_setup(self):
+        from kestrel.cli import build_parser
+        import contextlib
+        import io
+        parser = build_parser()
+        for command in ("setup", "mcp"):
+            for flag in (["--full-access"], ["--approvals", "none"]):
+                self.assertEqual(parser.parse_args([command, *flag]).approvals, "none")
+            for mode in ("mac", "client", "none"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parser.parse_args([command, "--approvals", mode, "--full-access"])
+        with patch("kestrel.cli.mcp_main") as launch:
+            for flags, expected in (([], "mac"), (["--full-access"], "none"), (["--approvals", "client"], "client")):
+                args = parser.parse_args(["mcp", *flags])
+                args.func(args)
+                launch.assert_called_with(approvals=expected)
