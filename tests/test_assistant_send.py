@@ -48,6 +48,11 @@ class AssistantSendTests(unittest.TestCase):
             self.assertTrue(needs_review(label), label)
 
 
+    def test_send_placeholder_is_typable(self):
+        validate({"op": "batch", "steps": [{"op": "type", "label": "Send a message", "text": "hi"}]})
+        with self.assertRaises(ValueError):
+            validate({"op": "batch", "steps": [{"op": "tap", "label": "Send"}]})
+
     def test_box_hint_keeps_full_width(self):
         with self.assertRaises(ValueError) as caught:
             validate(dict(BASE, field_box=[14, 762, 428, 872]))

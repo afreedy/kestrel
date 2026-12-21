@@ -770,7 +770,9 @@ class Session:
             if target.op == "tap" and not scope and readback.composer_send(screen, res.point):
                 state["miss"] = Miss("message_verification_required")
                 raise GuardMiss("message_verification_required")
-            if not target.strict and _is_consequential(screen, res):
+            # Typing never commits; only the later Send tap is reviewed. This keeps
+            # composers labelled "Send a message" usable in every app.
+            if target.op != "type" and not target.strict and _is_consequential(screen, res):
                 state["miss"] = Miss("separate_authorization_required")
                 raise GuardMiss("separate_authorization_required")
             is_live_frame = isinstance(getattr(screen, "frame", None), Frame)
@@ -1274,7 +1276,7 @@ class Session:
             ctrl = sem_res.control
             if op == "type" and (ctrl.secure or sensitive_field(ctrl.label)):
                 return await self.withheld("handoff_required", start, args=a)
-            is_consequential = bool(ctrl.label and needs_review(ctrl.label))
+            is_consequential = op != "type" and bool(ctrl.label and needs_review(ctrl.label))
             if is_consequential and not a.get("_engine_approved"):
                 return await self.withheld("separate_authorization_required", start, args=a)
 
@@ -1316,7 +1318,7 @@ class Session:
                 return await self.withheld("interruption_blocked", start)
             if a.get("guard") and not workflow.has(current, a["guard"]):
                 return await self.withheld("guard_changed", start)
-            if not a.get("_engine_approved") and any(
+            if op != "type" and not a.get("_engine_approved") and any(
                 needs_review(line.text) for line in overlapping_lines(current, sem_res.point, pad=8)
             ):
                 return await self.withheld("separate_authorization_required", start)
