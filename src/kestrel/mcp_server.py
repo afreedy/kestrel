@@ -240,6 +240,19 @@ class MCPServer:
         sent = self._handle_call({**params, "arguments": tap})
         result = json.loads(sent["content"][0]["text"])
         result["prepared"] = {"verified": True, "evidence": report.get("evidence"), "frame": report.get("frame")}
+        if result.get("executed") and not result.get("error") and result.get("lines"):
+            # Every composer clears after Send. A draft fragment still inside the
+            # field means the tap may not have sent, so say so instead of guessing.
+            left, top, right, bottom = raw["field_box"]
+            draft = raw["text"]
+            leftover = [l[0] for l in result["lines"]
+                        if len(l) >= 3 and left <= l[1] <= right and top <= l[2] <= bottom
+                        and l[0].strip() and l[0].strip() in draft]
+            result["draft_cleared"] = not leftover
+            if leftover:
+                result["recovery"] = "The draft is still in the field. Observe before deciding; do not resend blindly."
+            else:
+                result.update(verified=True, evidence="draft_cleared")
         sent["content"][0]["text"] = json.dumps(result, ensure_ascii=False)
         return sent
 

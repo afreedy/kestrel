@@ -503,7 +503,9 @@ def control_geometry(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) ->
         )
         if trimmed[0] < trimmed[2] and trimmed[1] < trimmed[3]
     ]
-    best = max(options, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), default=None)
+    # Prefer trimming above or below the control so wrapped text keeps its full width.
+    vertical = [b for b in options if b[0] == left and b[2] == right and b[3] - b[1] >= 24]
+    best = max(vertical or options, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), default=None)
     hint = f" For example field_box {best}, if the whole value still fits inside it." if best else ""
     raise ValueError(
         f"Control x,y ({x},{y}) is inside field_box {list(box)} or within 16 pt of it. Point x,y at the "

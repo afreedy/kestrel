@@ -48,5 +48,11 @@ class AssistantSendTests(unittest.TestCase):
             self.assertTrue(needs_review(label), label)
 
 
+    def test_box_hint_keeps_full_width(self):
+        with self.assertRaises(ValueError) as caught:
+            validate(dict(BASE, field_box=[14, 762, 428, 872]))
+        self.assertIn("[14, 762, 428, 833]", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
