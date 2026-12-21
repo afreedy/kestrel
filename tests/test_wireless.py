@@ -161,6 +161,32 @@ class StaticStream(unittest.IsolatedAsyncioTestCase):
         m._send_rtcp_pli = AsyncMock()
         return m
 
+    async def test_stopped_decoder_recovers_from_new_keyframe(self):
+        m, video = self.mirror(), wireless.WirelessVideo()
+        m._clients = set()
+        m._pli_tasks = set()
+        m._transcoder = Mock(spec=wireless.FastHevcTranscoder)
+        m._transcoder._stop = Mock()
+        m._transcoder._stop.is_set.return_value = True
+        m._ready = asyncio.Event()
+        fresh = Image.new("RGB", (440, 956), "red")
+
+        async def keyframe():
+            if m._refresh_pending:
+                m._transcoder = None
+                m._refresh_pending = False
+                m._idr_observed = True
+                m.accept_image(time.monotonic_ns(), fresh)
+
+        m._send_rtcp_pli.side_effect = keyframe
+        task = asyncio.create_task(m.pump(video))
+        try:
+            frame = await asyncio.to_thread(video.after, 0, 0.5)
+            self.assertEqual(frame.portrait().getpixel((0, 0)), (255, 0, 0))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_static_screen_with_rtcp_heartbeats_stays_alive_without_plis(self):
         m, video, udp = self.mirror(), wireless.WirelessVideo(), _FakeUdp()
         raw1 = Image.new("RGBA", (1320, 2868), (10, 20, 30, 255)).tobytes()

@@ -8,6 +8,25 @@ from kestrel.session import Session
 
 class Recovery(unittest.TestCase):
     @patch("kestrel.worker.time.sleep")
+    def test_plain_observation_batch_recovers(self, sleep):
+        worker = mcp.Worker()
+        worker._request = Mock(side_effect=[
+            {"error": "wifi_stream_lost"},
+            {"transport": "wifi", "frame": "new", "jpeg": "fresh"},
+        ])
+        result = worker.request({"op": "batch", "steps": [{"op": "observe"}]})
+        self.assertEqual(result.get("frame"), "new")
+
+    def test_never_replay_dependent_reads_or_input(self):
+        for steps in [[{"op": "observe", "changed": True}],
+                      [{"op": "observe"}, {"op": "tap", "label": "OK"}]]:
+            worker = mcp.Worker()
+            worker._request = Mock(return_value={"error": "wifi_stream_lost"})
+            worker.request({"op": "batch", "steps": steps})
+            worker._request.assert_called_once()
+
+
+    @patch("kestrel.worker.time.sleep")
     def test_startup_stream_loss_can_retry_a_read_once(self, sleep):
         worker = mcp.Worker()
         worker._request = Mock(side_effect=[
