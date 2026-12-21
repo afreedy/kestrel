@@ -6,7 +6,7 @@ Replaces private plugin schema validators with a small self-contained validator.
 
 from .config import ACTIONS, DEFAULT_MS, MAX_MS, needs_review
 from .geometry import DEFAULT_GEOMETRY, MAX_SUPPORTED_HEIGHT, MAX_SUPPORTED_WIDTH, ScreenGeometry
-from .plans import bind
+from .plans import bind, checked_expectation, semantic_target
 from .routines import NAMES, expand
 
 BOOL = {"type": "boolean"}
@@ -341,7 +341,7 @@ COMMON_PROPS = {
     "identifier": string("Accessibility identifier to match", 256),
     "within": string("Container, sheet, section, or row context name", 128),
     "state": obj({"enabled": BOOL, "selected": BOOL, "focused": BOOL}),
-    "mode": string("Text entry mode", enum=["replace", "append", "clear", "submit"]),
+    "mode": string("Text entry mode. Replace requires an empty field.", enum=["replace", "append"]),
     "multiline": BOOL,
     "expect": {
         "oneOf": [
@@ -544,6 +544,8 @@ def validate_box(key: str, box: list[int] | tuple[int, int, int, int], geometry:
 
 def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
     validate_schema(args, SCHEMA)
+    if args.get("op") != "batch":
+        args = checked_expectation(args)
     if args["op"] == "setup":
         if set(args) - {"op", "enable_wifi"}:
             raise ValueError("setup only accepts enable_wifi")
@@ -670,6 +672,7 @@ def validate_step(
     args: dict, *, in_batch: bool = False, step_index: int = 0, geometry: ScreenGeometry = DEFAULT_GEOMETRY,
     verified_request: bool = False,
 ) -> None:
+    args = checked_expectation(args)
     op = args["op"]
     allowed = ALLOWED[op] | {"op"}
     if set(args) - allowed:
@@ -795,6 +798,11 @@ def validate_step(
 
     if args.get("strict") and {"index", "near", "offset_x", "offset_y"} & args.keys():
         raise ValueError("Strict point actions cannot use relocation hints")
+    if semantic_target(args):
+        if {"field_box", "context_box", "authorized", "x", "y", "offset_x", "offset_y", "near", "navigation"} & args.keys():
+            raise ValueError("Keep semantic targets separate from coordinates and verified field actions")
+        if "absent" in args and "expect" in args:
+            raise ValueError("Use one expectation for a semantic action")
     if op in ("tap", "type"):
         has_xy = "x" in args or "y" in args
         if has_xy and not ("x" in args and "y" in args):
@@ -835,7 +843,9 @@ def validate_step(
             raise ValueError("Focused typing needs a standalone field point")
         if args.get("focused") and not {"frame", "x", "y", "guard"} <= args.keys():
             raise ValueError("Focused typing requires current frame, guard and field x,y")
-        if "text" not in args and args.get("mode") != "clear":
+        if args.get("mode") in ("clear", "submit"):
+            raise ValueError("Use a separate reviewed control for clearing or submitting a field")
+        if "text" not in args:
             raise ValueError("type requires text")
         raw_text = args.get("text", "")
         if args.get("clipboard") is False and raw_text and not raw_text.isascii():

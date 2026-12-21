@@ -256,6 +256,8 @@ def evaluate_semantic_expect(
     want_absent = expect.get("absent")
 
     if want_absent:
+        if not any(c.visible is not False for c in snapshot.controls):
+            return WaitEvaluation(False, "no_visible_controls")
         ab = want_absent.strip().casefold()
         for c in snapshot.controls:
             if c.visible is False:

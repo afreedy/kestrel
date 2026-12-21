@@ -105,6 +105,18 @@ Kestrel tells agents to batch the longest predictable sequence of navigation, ty
 
 Clients that support skills can also use the [Kestrel skill](skills/kestrel/SKILL.md). For more examples, recovery steps and approval diagnostics, call the tool with `{"op":"help"}`. This call works without opening a phone session.
 
+### Read controls by name
+
+Use `{"op":"observe","view":"elements"}` to get a compact list of visible controls. Kestrel reads accessibility information where available and uses screen text to fill gaps. Check `sources` and `coverage_warnings` before relying on a missing control. Omit `view` for the usual screenshot.
+
+Use a reference from the current observation. For example, if the Stopwatch tab has reference `s2:7`, you can open it and check that Start appears.
+
+```json
+{"op":"tap","ref":"s2:7","expect":"Start"}
+```
+
+For a button that should disappear, use `{"op":"tap","label":"Dismiss","absent":"Dismiss"}`. The nested form `"expect":{"absent":"Dismiss"}` also works. If an action ran but verification failed, read the screen before deciding what to do next. Never repeat an uncertain input automatically.
+
 ## Where Kestrel is going
 
 Kestrel is an early developer alpha. Today it's a local MCP server for developers who want their agent to use a real iPhone.

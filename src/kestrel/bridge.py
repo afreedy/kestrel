@@ -435,6 +435,11 @@ class Bridge:
             )
             if focus_delay > 0:
                 await asyncio.sleep(focus_delay)
+            # Stop may have arrived while focus was moving.
+            if self.before_input:
+                reason = self.before_input()
+                if reason:
+                    raise GuardMiss(reason)
             await enter()
 
         return await self._act(
@@ -533,6 +538,11 @@ class Bridge:
             )
             if focus_delay > 0:
                 await asyncio.sleep(focus_delay)
+            # Stop may have arrived while focus was moving.
+            if self.before_input:
+                reason = self.before_input()
+                if reason:
+                    raise GuardMiss(reason)
             await enter()
             ack = time.monotonic()
             self.phase = "result"
