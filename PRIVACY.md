@@ -14,14 +14,14 @@ The MCP client receives screenshots and recognized text. Its provider may proces
 
 ## Clipboard use
 
-For ordinary text, Kestrel asks once per request before using the iPhone
+In Mac and client modes, Kestrel asks once per request before using the iPhone
 clipboard. Review the proposed values before approving. Kestrel temporarily
 reads the previous clipboard and tries to restore it after each paste if it
 still contains the pasted text. Sync or interruption can leave text on the
 clipboard. Use `clipboard: false` for keyboard-only ASCII input. Keep passwords,
 verification codes and other secrets out of requests.
 
-Reading copied text requires separate approval. The client receives up to 4,000 characters. With client approvals enabled, the form can include the requested target, draft text and proposed clipboard values. Client logs and automated hooks may see these details. Use Mac dialogs to keep approval prompts local.
+In those modes, reading copied text requires separate approval. With `--approvals none`, your client can read and replace copied text without a Kestrel prompt. The client receives up to 4,000 characters. With client approvals enabled, the form can include the requested target, draft text and proposed clipboard values. Client logs and automated hooks may see these details. Use Mac dialogs to keep approval prompts local.
 
 ## Clearing data and uninstalling
 

@@ -57,7 +57,14 @@ Restart your client and look for one tool named `kestrel`. Screenshots and recog
 
 > Open Clock on my iPhone, tell me which cities are in World Clock, then close the session.
 
-Keep the phone unlocked in portrait. USB takes priority. To try paired Wi-Fi, close the session, unplug the cable and start a new observation.
+### Enable Wi-Fi in Finder
+
+1. Leave USB connected. Open Finder and select your iPhone under **Locations**.
+2. In **General → Options**, enable **Show this iPhone when on Wi-Fi** and click **Apply**.
+3. Keep both devices on the same Wi-Fi network. Unplug USB and keep the iPhone unlocked in portrait.
+4. Let setup check the wireless connection and capture one local screen image. You can skip Wi-Fi and use USB.
+
+USB takes priority. Close your session before changing connections. See [Apple’s Finder instructions](https://support.apple.com/en-au/102471).
 
 ## For developers
 
@@ -81,7 +88,9 @@ Kestrel queries live display metadata (`DeviceInfoService`) and refuses input on
 
 By default, Kestrel asks on your Mac. Choose client forms during setup only if you trust your MCP client and its automation to answer on your behalf. Kestrel checks the capabilities of the current connection. A client without form support gets the Mac dialog instead.
 
-| Request | What happens |
+For a dedicated, trusted client, `kestrel mcp --approvals none` removes all Kestrel prompts, including clipboard access, sends, purchases and deletions. This persists whenever the client starts the server with that flag. Client permissions and iPhone authentication still apply. [Switch modes and diagnose prompts](docs/CLIENTS.md#approval-modes).
+
+| Request | Default Mac mode |
 | --- | --- |
 | Observe, launch or scroll | Your client controls tool access. |
 | Type with paste | One clipboard prompt covers the proposed fields in this call. |

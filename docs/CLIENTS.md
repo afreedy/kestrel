@@ -11,6 +11,20 @@ Run `./install.sh` from the checkout on your Mac. To repeat setup later, use `.v
 
 Use a local client that can launch a process on the paired Mac. Restart it after changes. Check for the `kestrel` tool and ask it to describe Clock, then close the session. A local image check verifies capture. The first request in your client verifies the integration.
 
+## Approval modes
+
+Choose a mode during setup. For an existing installation, update the server arguments in your client settings and restart the server. The default is `["mcp", "--approvals", "mac"]`.
+
+| Mode | Who decides |
+| --- | --- |
+| `mac` | You review the Mac dialog. |
+| `client` | Your MCP client handles a form, with Mac fallback if forms are unavailable. |
+| `none` | Kestrel grants each action automatically, including messages, purchases, deletions and clipboard access. |
+
+To disable Kestrel prompts for a trusted client, set its server arguments to `["mcp", "--approvals", "none"]`. This applies to **every task and session** using that configuration. Restore `mac` and restart to turn prompts back on. The client may still require its own confirmations. Full access in the client never changes Kestrel’s startup mode.
+
+Call `kestrel` with `{"op":"help"}` on the same connection to check `approvals` (configured mode), `approval_route` (actual handler) and `last_form_result`. An unchecked box, malformed answer, client error, decline, cancellation or timeout blocks the action. No form content is stored in this diagnostic.
+
 ## Who can approve?
 
 The server defaults to `kestrel mcp --approvals mac`. The Mac dialog shows the request and any supplied target or draft. Check the actual phone before deciding. A label supplied by an agent can be inaccurate. The dialog defaults to denial.
@@ -20,6 +34,10 @@ To let a trusted client collect decisions, choose client forms in setup or chang
 Kestrel checks for [MCP form elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) during initialization. Client names and versions alone cannot establish support. Clients offering only URL prompts or no elicitation use the Mac dialog. Once a form is sent, a decline, cancellation, timeout or invalid response ends the request. Kestrel never repeats the question through a second channel.
 
 The form starts unchecked. To accept, select **Approve once** and submit. The client controls the layout and may also prompt for permission to invoke the tool. If your client cannot render forms reliably, use Mac approval and restart it.
+
+## Wireless setup
+
+Follow the [Finder steps](../README.md#enable-wi-fi-in-finder) while the cable is connected. Setup checks that a new capture actually used Wi-Fi. If USB is still attached, disconnect it and retry. A failed wireless check leaves USB available.
 
 ## Recovery
 

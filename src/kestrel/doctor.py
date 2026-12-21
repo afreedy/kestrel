@@ -278,6 +278,13 @@ async def _check_usb_and_tunnel(udid: str | None) -> tuple[CheckResult, CheckRes
     return usb_res, tunnel_res
 
 
+FINDER_WIFI = (
+    "With USB connected, open Finder and select your iPhone under Locations. "
+    "In General, scroll to Options, enable “Show this iPhone when on Wi-Fi” and click Apply. "
+    "Keep both devices on the same Wi-Fi network and your iPhone unlocked."
+)
+
+
 async def _check_wifi(udid: str | None) -> CheckResult:
     if not udid:
         return CheckResult("wifi_tunnel", "skip", "No paired iPhone recorded for Wi-Fi check.")
@@ -311,7 +318,7 @@ async def _check_wifi(udid: str | None) -> CheckResult:
             "wifi_tunnel",
             "fail",
             "Paired Wi-Fi tunnel unreachable.",
-            remediation="Keep the iPhone awake on the same Wi-Fi network, visible in Finder, or plug in USB.",
+            remediation=FINDER_WIFI,
         )
     except Exception as exc:
         return CheckResult("wifi_tunnel", "fail", f"Wi-Fi check failed: {exc}")

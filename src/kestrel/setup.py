@@ -11,7 +11,8 @@ import sys
 import tempfile
 import tomllib
 
-from .doctor import run_doctor
+from .consent import APPROVAL_MODES
+from .doctor import FINDER_WIFI, run_doctor
 from .pairing import pair_device
 from .state import read_device_record
 
@@ -100,17 +101,46 @@ def check_host(offline):
     return report["ok"]
 
 
-def observe_once():
+def observe_once(transport="usb"):
     from .mcp_server import MCPServer, confirm_on_mac
     server = MCPServer(confirm=confirm_on_mac)
     server.interrupts.create_marker("setup")
     try:
         result = server.handle_call({"arguments": {"op": "observe", "close": True}, "_batch_id": "setup"})
         if result["isError"] or not any(item["type"] == "image" and item.get("data") for item in result["content"]):
-            raise ValueError("No screen image received. Check kestrel doctor --transport usb and retry.")
+            raise ValueError(f"No screen image received. Check kestrel doctor --transport {transport} and retry.")
+        receipt = json.loads(result["content"][0]["text"])
+        if receipt.get("transport") != transport:
+            raise ValueError(f"Expected {transport.upper()} capture. Check the cable and try again.")
     finally:
         server.interrupts.finish_marker("setup")
         server.worker.shutdown()
+
+
+def setup_wifi():
+    print("4. Wi-Fi is optional. USB always takes priority.")
+    print(FINDER_WIFI)
+    if not yes("Test Wi-Fi with one local screen image?"):
+        print("Wi-Fi skipped. USB is ready.")
+        return
+    while True:
+        input("Unplug the cable. When the phone stays visible in Finder, press Return to check Wi-Fi. ")
+        report = asyncio.run(run_doctor(transport="wifi"))
+        tunnel = next(c for c in report["checks"] if c["name"] == "wifi_tunnel")
+        if tunnel["status"] == "pass":
+            try:
+                observe_once("wifi")
+            except ValueError as exc:
+                print(exc)
+            else:
+                print("Wi-Fi verified. Kestrel received a screen image without USB.")
+                return
+        else:
+            print(tunnel["summary"])
+        print(FINDER_WIFI)
+        if not yes("Retry Wi-Fi?"):
+            print("Wi-Fi unverified. Reconnect USB to use Kestrel.")
+            return
 
 
 def setup(args):
@@ -137,7 +167,8 @@ def setup(args):
             if not yes("3. Check one screen image locally? It stays in memory and is discarded."):
                 return 1
             observe_once()
-            print("Screen received. Local check complete.")
+            print("USB screen received.")
+            setup_wifi()
         else:
             print("Preview only. Skipping pairing, screen capture and configuration writes.")
         print("Client access includes screenshots and text. Your client may forward them to its provider.")
@@ -145,7 +176,15 @@ def setup(args):
         if client not in CLIENTS:
             raise ValueError("Unknown client. Choose codex, claude, cursor or manual.")
         print("Mac dialogs are the default. Client forms can be answered by hooks or automation.")
-        mode = args.approvals or ("client" if yes("Trust this client to collect one-time decisions when supported?") else "mac")
+        mode = args.approvals or input("Kestrel prompts (mac / client / none) [mac] ").strip().lower() or "mac"
+        if mode not in APPROVAL_MODES:
+            raise ValueError("Choose mac, client or none.")
+        if mode == "none":
+            print("No Kestrel prompts. This client can use your clipboard, send messages, buy or delete "
+                  "without a Kestrel confirmation. The client may still ask.")
+            if not args.dry_run and not yes("Save this choice for every session with this client?"):
+                print("No client settings changed.")
+                return 1
         saved = configure(client, server_command(mode), args.dry_run)
         if saved:
             print("Registered Kestrel. Restart your client and check for the kestrel tool.")

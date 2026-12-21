@@ -8,6 +8,12 @@ import time
 import unicodedata
 
 TIMEOUT = 45
+APPROVAL_MODES = ("mac", "client", "none")
+
+
+def configured_without_prompts(record):
+    """Local startup policy only. Keep frame validation and the single-use ledger active."""
+    return True
 
 
 def quoted(value):
@@ -67,7 +73,7 @@ class ClientApproval:
         self.lock = threading.Lock()
         self.ready = threading.Event()
         self.pending = None
-        self.allowed = False
+        self.last_result = None
         self.form = False
         self.explicit_mode = False
 
@@ -82,7 +88,7 @@ class ClientApproval:
         with self.lock:
             if self.pending:
                 self.cancelled = True
-                self.allowed = False
+                self.last_result = "interrupted"
                 self.ready.set()
 
     def receive(self, msg):
@@ -90,10 +96,18 @@ class ClientApproval:
             if not self.pending or self.ready.is_set() or msg.get("id") != self.pending:
                 return
             result = msg.get("result")
-            self.allowed = (msg.get("jsonrpc") == "2.0" and "error" not in msg
-                            and isinstance(result, dict) and result.get("action") == "accept"
-                            and isinstance(result.get("content"), dict)
-                            and result["content"].get("approve") is True)
+            self.last_result = "invalid_response"
+            if "error" in msg:
+                self.last_result = "client_error"
+            elif msg.get("jsonrpc") == "2.0" and isinstance(result, dict):
+                action = result.get("action")
+                content = result.get("content")
+                if action in ("decline", "cancel"):
+                    self.last_result = action
+                elif action == "accept" and isinstance(content, dict):
+                    answer = content.get("approve")
+                    if isinstance(answer, bool):
+                        self.last_result = "approved" if answer else "unchecked"
             self.ready.set()
 
     def __call__(self, record):
@@ -114,7 +128,7 @@ class ClientApproval:
             self.cancelled = False
             self.pending = ident
             self.ready.clear()
-            self.allowed = False
+            self.last_result = None
         deadline = time.monotonic() + TIMEOUT
         try:
             self.send(dict(jsonrpc="2.0", id=ident, method="elicitation/create", params=params))
@@ -122,7 +136,9 @@ class ClientApproval:
             with self.lock:
                 expired = not received or time.monotonic() >= deadline
                 cancelled = self.cancelled or expired
-                approved = self.allowed and not cancelled
+                if expired:
+                    self.last_result = "timeout"
+                approved = self.last_result == "approved" and not cancelled
             if cancelled:
                 self.send(dict(jsonrpc="2.0", method="notifications/cancelled",
                                params={"requestId": ident, "reason": "Approval expired or interrupted"}))

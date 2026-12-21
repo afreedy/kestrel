@@ -2,12 +2,13 @@ import argparse
 import io
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from kestrel.setup import configure, setup, observe_once, check_host
+from kestrel.setup import configure, setup, setup_wifi, observe_once, check_host
 
 
 class Setup(unittest.TestCase):
@@ -32,10 +33,12 @@ class Setup(unittest.TestCase):
     def test_setup_from_pairing_to_config(self):
         with patch("kestrel.setup.read_device_record", return_value=None), patch("kestrel.setup.yes", return_value=True), \
                 patch("kestrel.setup.pair_device", return_value=Mock(ok=True)) as pair, \
-                patch("kestrel.setup.check_host", return_value=True), patch("kestrel.setup.observe_once") as capture:
+                patch("kestrel.setup.check_host", return_value=True), patch("kestrel.setup.observe_once") as capture, \
+                patch("kestrel.setup.setup_wifi") as wifi:
             self.assertEqual(setup(self.args), 0)
             pair.assert_awaited_once()
             capture.assert_called_once()
+            wifi.assert_called_once()
             entry = json.loads(self.path.read_text())["mcpServers"]["kestrel"]
             self.assertEqual(entry["args"][-3:], ["mcp", "--approvals", "mac"])
 
@@ -44,6 +47,7 @@ class Setup(unittest.TestCase):
             with patch("kestrel.mcp_server.MCPServer") as cls:
                 server = cls.return_value
                 server.handle_call.return_value = {"isError": False, "content": [
+                    {"type": "text", "text": json.dumps({"transport": "usb"})},
                     {"type": "image" if success else "text", "data": "a"}]}
                 if success:
                     observe_once()
@@ -51,6 +55,40 @@ class Setup(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         observe_once()
                 server.worker.shutdown.assert_called_once()
+
+    def test_wifi_requires_unplug_and_new_image(self):
+        def report(status):
+            return {"checks": [{"name": "wifi_tunnel", "status": status, "summary": "USB attached"}]}
+        with patch("builtins.input", side_effect=["y", "", "y", ""]), \
+                patch("kestrel.setup.run_doctor", side_effect=[report("skip"), report("pass")]) as doctor, \
+                patch("kestrel.setup.observe_once") as capture:
+            setup_wifi()
+            doctor.assert_awaited_with(transport="wifi")
+            capture.assert_called_once_with("wifi")
+            self.assertIn("Show this iPhone when on Wi-Fi", sys.stdout.getvalue())
+
+    def test_wifi_can_be_skipped(self):
+        with patch("builtins.input", return_value=""), patch("kestrel.setup.run_doctor") as doctor:
+            setup_wifi()
+            doctor.assert_not_called()
+
+    def test_usb_image_cannot_pass_wifi_check(self):
+        with patch("kestrel.mcp_server.MCPServer") as cls:
+            server = cls.return_value
+            server.handle_call.return_value = {"isError": False, "content": [
+                {"type": "text", "text": json.dumps({"transport": "usb"})},
+                {"type": "image", "data": "a"}]}
+            with self.assertRaisesRegex(ValueError, "WIFI"):
+                observe_once("wifi")
+            server.worker.shutdown.assert_called_once()
+
+    def test_prompt_free_setup_requires_opt_in(self):
+        self.args.approvals = "none"
+        with patch("kestrel.setup.check_host", return_value=True), patch("kestrel.setup.read_device_record", return_value=True), \
+                patch("kestrel.setup.observe_once"), patch("kestrel.setup.setup_wifi"), \
+                patch("builtins.input", side_effect=["y", ""]), patch("kestrel.setup.configure") as save:
+            self.assertEqual(setup(self.args), 1)
+            save.assert_not_called()
 
     def test_missing_usb_blocks_setup(self):
         report = {"ok": True, "checks": [{"name": "usb_device", "status": "warn", "summary": "missing"}]}

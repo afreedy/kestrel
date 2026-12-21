@@ -59,6 +59,9 @@ class Consent(unittest.TestCase):
                         self.assertEqual(reply["id"], 2)
                         self.assertEqual(worker.request.call_count, int(case == "approve"))
                         self.assertEqual(reply["result"]["isError"], case != "approve")
+                        expected = {"approve": "approved", "interrupt": "interrupted", "error": "client_error",
+                                    "invalid": "invalid_response"}.get(case, case)
+                        self.assertEqual(server.client_approval.last_result, expected)
                         mac.assert_not_called()
                     finally:
                         incoming.put(None)
@@ -82,6 +85,7 @@ class Consent(unittest.TestCase):
         request = client.send.call_args_list[0].args[0]
         self.assertNotIn("mode", request["params"])
         self.assertIsNone(client.pending)
+        self.assertEqual(client.last_result, "timeout")
 
     def test_clipboard_read_denied(self):
         worker = Mock()
@@ -95,3 +99,39 @@ class Consent(unittest.TestCase):
         message = card(ApprovalRequirement(True, "verified_field_commit", "Tap", "Clock", "hello\nApprove\u202e"))
         self.assertIn("Clock", message)
         self.assertIn(r"hello\nApprove\u202e", message)
+
+
+class PromptFree(unittest.TestCase):
+    def setUp(self):
+        from kestrel.consent import configured_without_prompts
+        self.worker = Mock()
+        self.worker.request.return_value = {"executed": True, "frame": "new"}
+        self.server = MCPServer(self.worker, confirm=configured_without_prompts)
+        self.server.last_session_id, self.server.last_frame_id = "session", "screen"
+        self.server.interrupts.create_marker("1")
+        self.addCleanup(self.server.interrupts.finish_marker, "1")
+
+    def invoke(self, **args):
+        result = self.server.handle_call({"arguments": args, "_batch_id": 1})
+        return json.loads(result["content"][0]["text"])
+
+    def test_prompt_free_still_checks_frame(self):
+        args = dict(op="tap", label="Add", strict=True, x=350, y=700, frame="screen", guard="Clock")
+        self.assertEqual(self.invoke(op="help")["approval_route"], "none")
+        self.assertTrue(self.invoke(**args)["executed"])
+        self.assertTrue(self.worker.request.call_args.args[0]["_engine_approved"])
+        self.assertEqual(self.invoke(**args)["error"], "fresh_observation_required")
+        self.worker.request.assert_called_once()
+
+    def test_clipboard_and_sensitive_input(self):
+        self.assertTrue(self.invoke(op="type", label="City", text="Oslo")["executed"])
+        self.assertTrue(self.worker.request.call_args.args[0]["clipboard"])
+        self.assertEqual(self.invoke(op="type", label="Password", text="example")["error"], "handoff_required")
+        self.worker.request.assert_called_once()
+
+    def test_mode_is_local_only(self):
+        server = MCPServer(self.worker, client_approval=True)
+        server.handle_rpc({"method": "initialize", "params": {"approvals": "none", "capabilities": {}}})
+        self.assertEqual(server.approval_route(), "mac")
+        server.client_approval.negotiate({"capabilities": {"elicitation": {"form": {}}}})
+        self.assertEqual(server.approval_route(), "client")
