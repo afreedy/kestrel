@@ -1,6 +1,7 @@
 """Shared Kestrel release fingerprint, protocol limits, and action classification."""
 
 import hashlib
+import os
 from pathlib import Path
 import re
 
@@ -111,14 +112,25 @@ def build_id() -> str:
 
 BUILD = build_id()
 
+# Chat assistant apps have no recipient header. prepare_message without a
+# recipient checks the foreground bundle against this list instead.
+ASSISTANT_BUNDLES = frozenset(
+    filter(None, (os.getenv("KESTREL_ASSISTANT_BUNDLES") or
+                  "com.openai.chat,com.anthropic.claude,com.google.Gemini").split(","))
+)
+ASSISTANT_GUARD = "@assistant"
+
 
 # Defense in depth for labelled controls. An icon may have no OCR label.
+# Only labels that message, publish, spend or destroy something get reviewed.
+# Reversible or navigational labels such as Share, Like, Follow, Allow, Accept
+# and Sign in caused false stops and go through as ordinary taps.
 def needs_review(text: str) -> bool:
     return bool(
         re.match(
             r"^(?:send|submit|confirm|buy|purchase|pay|order now|place order|checkout|"
-            r"delete|remove|erase|transfer|post|publish|share|subscribe|allow|approve|"
-            r"follow|like|sign in|log in|sign out|accept|install|book now|make offer)\b",
+            r"delete|remove|erase|transfer|post|publish|subscribe|approve|"
+            r"install|book now|make offer)\b",
             text.strip().casefold().lstrip("•·✓✔›‹←→+ "),
         )
     )

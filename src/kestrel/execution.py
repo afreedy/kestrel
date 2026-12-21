@@ -368,8 +368,6 @@ def plan_text_entry(
     if submit_return:
         consequential = True
         warnings.append("return_treated_as_potentially_consequential")
-    elif context_label and needs_review(context_label):
-        consequential = True
 
     if mode == "clear":
         expected = ""
@@ -564,7 +562,7 @@ def partition_safe_tap_groups(
         op = step.get("op")
         label = str(step.get("label") or step.get("exact_label") or "")
         is_conseq = bool(
-            (label and needs_review(label))
+            (op != "type" and label and needs_review(label))
             or step.get("strict")
             or step.get("authorized")
             or step.get("approval_id")

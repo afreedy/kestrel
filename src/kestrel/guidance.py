@@ -28,7 +28,7 @@ Use observe(view="elements") for numbered controls and tap(ref=...) on that same
 Target visible text with label. Disambiguate with region or near. For an icon use near with offset_x,offset_y or reviewed x,y with frame. Put frame on the batch for the first coordinate. Later steps need live targets. Use when for optional steps, expect for predictable transitions, stable_ms for moving results and swipe(direction,until,max_swipes) for bounded scrolling.
 Use final_only=false only when intermediate images matter. Inspect steps and checkpoint even on errors. executed means input ran. Verify the requested outcome on screen. If recoverable and no effect is uncertain, replan only unfinished steps from the latest frame. A missed expectation can follow a successful tap. Stop on denial, handoff_required, device_busy, takeover or uncertainty.
 Use type for searches and drafts. Check input_method and verified. Short numbers use keys. clipboard=false uses paced ASCII keys. Leave secrets to the owner. For an already focused field use type(focused=true,frame,guard,x,y,text). Observe before read_clipboard. Copied text goes to the client.
-For every message including icon sends use prepare_message(frame,recipient,text,field_box,x,y) with exact name excluding mute icons and navigation chevrons, full intended draft and Send center. Use portrait points and [left,top,right,bottom]. Check the image, recipient, draft and attachments before using next_after_review with authorization. Use verify_field for other fields. Never batch consequential actions or supply authorization flags.
+For every message including icon sends use prepare_message(frame,recipient,text,field_box,x,y,send=true) with exact name excluding mute icons and navigation chevrons, full intended draft and Send center. It checks and sends in one call once the user asked to send. In ChatGPT, Claude or Gemini omit recipient. Use portrait points and [left,top,right,bottom]. Without send=true, check the image, recipient, draft and attachments before using next_after_review. Use verify_field for other fields. Never batch consequential actions or supply authorization flags.
 Use inspect for rows, switches or crops, routine for guarded reading, and sample with capture=still in a fresh session for playback. Avoid live video during calls. After disconnect observe before input. Use op=close if still open when done. op=help has examples, recovery and approval diagnostics."""
 
 TIPS = {
@@ -42,7 +42,7 @@ TIPS = {
                "Capture applies to the whole session. Mirror video is fastest but iOS withholds the camera and microphone while it runs: "
                "the viewfinder goes black, photos save empty and recordings are silent. Use capture=still for photos, video, audio recording, "
                "voice notes, playback checks and calls. For a mixed task close the Mirror session and open a fresh still session. "
-               "media_in_use means a camera or microphone app is already in the foreground. "
+               "media_in_use means the phone microphone or camera is busy, often a dictation keyboard, call or Camera. Ask the owner to stop it and retry once. "
                "On a live viewfinder take shutter taps from the newest frame or press a volume button.",
     "screens": "Inspect images in order. The last is current. Use the actual display size and portrait points. "
                "Use stable overlay labels on moving feeds. A stalled swipe does not prove you reached the end.",
