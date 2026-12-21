@@ -127,83 +127,133 @@ final class EngineBridgeModel: ObservableObject {
     }
 }
 
+private extension Color {
+    init(hex: UInt32, opacity: Double = 1.0) {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        self.init(.sRGB, red: r, green: g, blue: b, opacity: opacity)
+    }
+}
+
 struct FloatingControllerView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var model = EngineBridgeModel()
 
+    private var p: KestrelDesktopTokens.Palette {
+        colorScheme == .dark ? KestrelDesktopTokens.dark : KestrelDesktopTokens.light
+    }
+
+    private var ruleColor: Color {
+        Color(hex: p.ruleHex, opacity: p.ruleAlpha)
+    }
+
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: KestrelDesktopTokens.space3) {
             HStack {
                 Circle()
-                    .fill(model.state.sessionId != nil ? Color.green : Color.secondary)
+                    .fill(model.state.sessionId != nil ? Color(hex: p.successHex) : Color(hex: p.mutedHex))
                     .frame(width: 8, height: 8)
-                Text("Kestrel Controller")
-                    .font(.headline)
+                Text("Kestrel")
+                    .font(.system(size: KestrelDesktopTokens.textMd, weight: .regular, design: .serif))
+                    .foregroundStyle(Color(hex: p.textHex))
                 Spacer()
-                Text("Owner: \(model.state.controlOwner)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(model.state.controlOwner.uppercased())
+                    .font(.system(size: KestrelDesktopTokens.textMicro, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color(hex: p.secondaryHex))
+                    .padding(.horizontal, KestrelDesktopTokens.space2)
+                    .padding(.vertical, 3)
+                    .background(Color(hex: p.controlHex))
+                    .overlay(Capsule().stroke(ruleColor, lineWidth: 1))
+                    .clipShape(Capsule())
             }
 
             ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.black.opacity(0.88))
+                RoundedRectangle(cornerRadius: KestrelDesktopTokens.radiusLg)
+                    .fill(Color(hex: KestrelDesktopTokens.slateHex))
+                    .overlay(RoundedRectangle(cornerRadius: KestrelDesktopTokens.radiusLg).stroke(ruleColor, lineWidth: 1))
                 if let img = model.previewImage {
                     Image(nsImage: img)
                         .resizable()
                         .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .clipShape(RoundedRectangle(cornerRadius: KestrelDesktopTokens.radiusMd))
+                        .padding(KestrelDesktopTokens.space1)
                 } else {
                     Text(model.state.currentStep)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
+                        .font(.system(size: KestrelDesktopTokens.textXs, design: .monospaced))
+                        .foregroundStyle(Color(hex: KestrelDesktopTokens.creamHex))
                 }
             }
             .frame(height: 360)
 
             HStack {
                 Text(model.state.currentStep)
-                    .font(.caption)
+                    .font(.system(size: KestrelDesktopTokens.textXs, design: .monospaced))
+                    .foregroundStyle(Color(hex: p.secondaryHex))
                     .lineLimit(1)
                 Spacer()
                 if model.state.listening {
                     Text("MIC ON")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.red)
+                        .font(.system(size: KestrelDesktopTokens.textMicro, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color(hex: KestrelDesktopTokens.paperHex))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: p.dangerHex))
+                        .clipShape(Capsule())
                 }
             }
 
             if let pending = model.state.pendingApproval {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Approval Required: \(pending.summary)")
-                        .font(.subheadline.bold())
+                VStack(alignment: .leading, spacing: KestrelDesktopTokens.space2) {
+                    Text("APPROVAL REQUIRED")
+                        .font(.system(size: KestrelDesktopTokens.textMicro, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color(hex: p.creamHex))
+                    Text(pending.summary)
+                        .font(.system(size: KestrelDesktopTokens.textSm, weight: .semibold))
+                        .foregroundStyle(Color(hex: p.textHex))
                     if let recipient = pending.recipient {
-                        Text("Recipient: \(recipient)").font(.caption)
+                        Text("Recipient: \(recipient)")
+                            .font(.system(size: KestrelDesktopTokens.textXs))
+                            .foregroundStyle(Color(hex: p.secondaryHex))
                     }
                     if let content = pending.content {
-                        Text("Content: \(content)").font(.caption).lineLimit(2)
+                        Text("Content: \(content)")
+                            .font(.system(size: KestrelDesktopTokens.textXs))
+                            .foregroundStyle(Color(hex: p.mutedHex))
+                            .lineLimit(2)
                     }
                     HStack {
                         Button("Deny", role: .destructive) { model.decideApproval(false) }
                         Spacer()
                         Button("Approve") { model.decideApproval(true) }
                             .buttonStyle(.borderedProminent)
+                            .tint(Color(hex: p.accentHex))
                     }
                 }
-                .padding(8)
-                .background(Color.orange.opacity(0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(KestrelDesktopTokens.space3)
+                .background(Color(hex: p.surfaceHex))
+                .overlay(RoundedRectangle(cornerRadius: KestrelDesktopTokens.radiusLg).stroke(Color(hex: p.warmHex), lineWidth: 1.5))
+                .clipShape(RoundedRectangle(cornerRadius: KestrelDesktopTokens.radiusLg))
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: KestrelDesktopTokens.space2) {
                 TextField("Command for iPhone...", text: $model.commandText)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: KestrelDesktopTokens.textSm))
+                    .foregroundStyle(Color(hex: p.textHex))
+                    .padding(.horizontal, KestrelDesktopTokens.space3)
+                    .padding(.vertical, KestrelDesktopTokens.space2)
+                    .background(Color(hex: p.controlHex))
+                    .overlay(RoundedRectangle(cornerRadius: KestrelDesktopTokens.radiusXl).stroke(ruleColor, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: KestrelDesktopTokens.radiusXl))
                     .onSubmit { model.sendTypedCommand() }
                 Button(model.state.listening ? "End Mic" : "PTT") {
                     model.togglePushToTalk()
                 }
+                .tint(Color(hex: p.accentHex))
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: KestrelDesktopTokens.space2) {
                 Button(model.state.sessionId == nil ? "Connect" : "Release") {
                     if model.state.sessionId == nil {
                         model.startEngine()
@@ -211,6 +261,8 @@ struct FloatingControllerView: View {
                         model.releasePhone()
                     }
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: p.accentHex))
                 Button(model.state.paused ? "Resume" : "Pause") {
                     model.togglePause()
                 }
@@ -220,11 +272,12 @@ struct FloatingControllerView: View {
                     model.stopImmediately()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .tint(Color(hex: p.dangerHex))
             }
         }
-        .padding(12)
-        .frame(width: 300)
+        .padding(KestrelDesktopTokens.space3)
+        .frame(width: 312)
+        .background(Color(hex: p.canvasHex))
     }
 }
 

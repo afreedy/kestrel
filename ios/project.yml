@@ -1,0 +1,51 @@
+# Optional XcodeGen spec for building and signing KestrelPhone + KestrelLiveActivity + KestrelRunner on iOS.
+# Requires Xcode.app (with iOS SDK) and an Apple Development signing team.
+# Ordinary Mac control over USB or Wi-Fi does NOT require building or installing this project.
+name: KestrelIOS
+options:
+  bundleIdPrefix: com.example.kestrel
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  KestrelPhone:
+    path: KestrelPhone
+  KestrelRunner:
+    path: KestrelRunner
+targets:
+  KestrelPhoneApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: KestrelPhone/App
+      - path: KestrelPhone/Shared
+    dependencies:
+      - package: KestrelPhone
+        product: KestrelPhoneCore
+      - target: KestrelWidgets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(KESTREL_BUNDLE_PREFIX).phone
+        INFOPLIST_KEY_NSSupportsLiveActivities: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Used only while push-to-talk voice control is active."
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Used to transcribe your voice commands for Kestrel."
+  KestrelWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: KestrelPhone/Widgets
+      - path: KestrelPhone/Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(KESTREL_BUNDLE_PREFIX).phone.widgets
+  KestrelRunnerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: KestrelRunner/UITests
+    dependencies:
+      - package: KestrelRunner
+        product: KestrelRunnerCore
+      - target: KestrelPhoneApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(KESTREL_BUNDLE_PREFIX).runner.uitests

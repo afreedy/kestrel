@@ -86,9 +86,9 @@ SNAPSHOT_ATTRS = [
 
 SNAPSHOT_OPTIONS = {
     "attributes": SNAPSHOT_ATTRS,
-    "maxDepth": 48,
-    "maxChildren": 512,
-    "maxArrayCount": 512,
+    "maxDepth": 24,
+    "maxChildren": 128,
+    "maxArrayCount": 128,
     "traverseFromParentsToChildren": True,
     "snapshotKeyHonorModalViews": False,
 }
@@ -120,7 +120,7 @@ MAX_NODES = 1024
 MAX_DEPTH = 48
 MAX_RECORDS = 32_768
 MAX_PACKET_BYTES = 20 * 1024 * 1024
-MAX_SESSION_BYTES = 40 * 1024 * 1024
+MAX_SESSION_BYTES = 120 * 1024 * 1024
 MAX_UNSOLICITED = 256
 SUBSCRIBED_MIN_ANSWER_S = 0.65
 
@@ -1052,7 +1052,11 @@ class RemoteAXClient:
                 try:
                     queue.put_nowait(raw)
                 except asyncio.QueueFull:
-                    fail("AX incoming queue full")
+                    try:
+                        queue.get_nowait()
+                        queue.put_nowait(raw)
+                    except (asyncio.QueueEmpty, asyncio.QueueFull):
+                        fail("AX incoming queue full")
 
         port = int(desc["Port"])
         try:
@@ -1120,6 +1124,15 @@ class RemoteAXClient:
         if self._fatal:
             raise RemoteAXError("malformed", self._fatal)
 
+        # Drain any stale unsolicited notifications queued while idle or typing.
+        while not self._queue.empty():
+            try:
+                stale = self._queue.get_nowait()
+                if not stale and self._fatal:
+                    raise RemoteAXError("malformed", self._fatal)
+            except asyncio.QueueEmpty:
+                break
+
         payload = encode_request(
             request_type,
             parameters,
@@ -1128,6 +1141,7 @@ class RemoteAXClient:
             client_type=client_type,
             wrap_nsdata=False,
         )
+        req_unsolicited = 0
         try:
             async with asyncio.timeout(timeout):
                 await self._dtx._ctrl_channel.invoke("processDataFromHost:", payload)
@@ -1141,7 +1155,8 @@ class RemoteAXClient:
                         raise RemoteAXError("malformed", "AX response is not a dictionary")
                     if fields.get("associatedRequestType") != request_type:
                         self.unsolicited_count += 1
-                        if self.unsolicited_count > MAX_UNSOLICITED:
+                        req_unsolicited += 1
+                        if req_unsolicited > MAX_UNSOLICITED:
                             raise RemoteAXError("malformed", "AX unsolicited notification budget exceeded")
                         continue
                     err = fields.get("error")
@@ -1342,9 +1357,9 @@ class RemoteAXClient:
             if pid is None:
                 if probe_pt is None:
                     if geometry is not None:
-                        probe_pt = (geometry.width * 0.5, geometry.height * 0.5)
+                        probe_pt = (geometry.width * 0.5, geometry.height * 0.28)
                     else:
-                        probe_pt = (200.0, 420.0)
+                        probe_pt = (200.0, 260.0)
                 hit_tok = await self.raw_hit_test(probe_pt, timeout=timeout)
                 pid = hit_tok.pid
 

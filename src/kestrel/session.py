@@ -1245,10 +1245,22 @@ class Session:
                     )
             act_ms = (time.monotonic() - t_act) * 1000.0
             after_vis = b.last or await asyncio.to_thread(b.video.screen)
-            after_snap, _ = await self._build_structured_snapshot(after_vis, view="elements")
             expect_val = a.get("expect")
+            post_view = a.get("view")
+            need_post_ax = bool(expect_val is not None or post_view in ("elements", "combined", "changes_since"))
+            after_snap, ax_fb = await self._build_structured_snapshot(
+                after_vis,
+                ax_hint=a.get("ax") if need_post_ax else "off",
+                view=post_view or "elements",
+            )
             eval_res = evaluate_semantic_expect(expect_val, after_snap, screen=after_vis)
-            data = await self.snapshot(after_vis, start, timing)
+            prev_defer = self._defer_image
+            if post_view in ("elements", "changes_since") or a.get("include_image") is False:
+                self._defer_image = True
+            try:
+                data = await self.snapshot(after_vis, start, timing)
+            finally:
+                self._defer_image = prev_defer
             data["executed"] = True
             data["verified"] = eval_res.met
             data["observation_id"] = after_snap.observation_id
@@ -1258,6 +1270,11 @@ class Session:
                 "method": sem_res.method,
                 "evidence": list(sem_res.evidence),
             }
+            if post_view in ("elements", "combined", "changes_since"):
+                view_payload = format_snapshot_view(after_snap, view=post_view, previous=active_snap)
+                if ax_fb:
+                    view_payload["ax_fallback"] = ax_fb
+                data.update(view_payload)
             data["receipt"] = ActionReceipt(
                 op=op,
                 status="verified" if eval_res.met else "dispatched",
@@ -1617,7 +1634,13 @@ class Session:
                 if s is not None
             )
             verified = marked and (verified or not checking)
-        data = await self.snapshot(screen, start, timing)
+        prev_defer = self._defer_image
+        if a.get("include_image") is False or (op == "observe" and a.get("view") in ("elements", "changes_since")):
+            self._defer_image = True
+        try:
+            data = await self.snapshot(screen, start, timing)
+        finally:
+            self._defer_image = prev_defer
         data.update(executed=bool(timing), verified=verified)
         if timing:
             self._input_generation += 1

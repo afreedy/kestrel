@@ -784,6 +784,7 @@ class IsolatedAXReader:
         self.consecutive_failures = 0
         self.retired_channels = 0
         self.fallback_count = 0
+        self.last_error: str | None = None
 
     async def read_snapshot(
         self,
@@ -806,11 +807,31 @@ class IsolatedAXReader:
                     budget + 0.25,
                 )
             else:
-                tree = await asyncio.wait_for(
-                    self._client.capture_explicit_snapshot(geometry=geometry, timeout=budget),
-                    budget + 0.25,
-                )
+                try:
+                    tree = await asyncio.wait_for(
+                        self._client.capture_explicit_snapshot(geometry=geometry, timeout=budget),
+                        budget + 0.25,
+                    )
+                except (TimeoutError, RemoteAXError) as snap_exc:
+                    snap_code = snap_exc.code if isinstance(snap_exc, RemoteAXError) else "timed_out"
+                    if snap_code != "timed_out":
+                        raise
+                    # Candidate C fallback: subscribed dump returns visibleChildren only,
+                    # avoiding offscreen chat/feed cell blowups in heavy apps.
+                    await self.retire()
+                    self._client = RemoteAXClient(rsd, transport=transport)
+                    sub_budget = min(budget, 2.5)
+                    await asyncio.wait_for(self._client.connect(timeout=min(sub_budget, 2.0)), sub_budget)
+                    tree = await asyncio.wait_for(
+                        self._client.capture_subscribed_dump(
+                            geometry=geometry,
+                            timeout=sub_budget,
+                            wait_additional_s=0.35,
+                        ),
+                        sub_budget + 0.6,
+                    )
             self.consecutive_failures = 0
+            self.last_error = None
             return tree, None
         except (TimeoutError, RemoteAXError, Exception) as exc:
             self.consecutive_failures += 1
@@ -819,6 +840,7 @@ class IsolatedAXReader:
             code = exc.code if isinstance(exc, RemoteAXError) else (
                 "timed_out" if isinstance(exc, TimeoutError) else type(exc).__name__
             )
+            self.last_error = f"{code}: {exc}"
             return None, code
 
     async def revalidate(
