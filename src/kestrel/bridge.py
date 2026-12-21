@@ -21,11 +21,12 @@ from .video import Frame, video_session
 
 _STABLE_P90 = 4
 _SETTLE_P90 = 2
-_DISPLAY_CACHE_S = 2.0
-_KEY_INTERVAL_S = 0.025
+_DISPLAY_CACHE_S = 5.0
+_KEY_INTERVAL_S = 0.012
 _TAP_HOLD_S = 0.015
-_SWIPE_DURATION_S = 0.12
-_SWIPE_STEPS = 6
+_FAST_TAP_HOLD_S = 0.010
+_SWIPE_DURATION_S = 0.09
+_SWIPE_STEPS = 5
 
 
 async def usb_devices(wait=6.0):
@@ -434,6 +435,11 @@ class Bridge:
             )
             if focus_delay > 0:
                 await asyncio.sleep(focus_delay)
+            # Stop may have arrived while focus was moving.
+            if self.before_input:
+                reason = self.before_input()
+                if reason:
+                    raise GuardMiss(reason)
             await enter()
 
         return await self._act(
@@ -478,6 +484,77 @@ class Bridge:
             ready=ready,
             guard_timeout=guard_timeout,
         )
+
+    async def tap_fast(self, x, y):
+        """Low-latency HID tap without pre/post Vision OCR loops."""
+        if self.stopped or asyncio.current_task() is not self.owner:
+            raise RuntimeError("Session stopped or not owned by this task")
+        begin = time.monotonic()
+        self.stopped = True
+        try:
+            await self._display(force=False)
+            if self.before_input:
+                reason = self.before_input()
+                if reason:
+                    raise GuardMiss(reason)
+            count = self.video.count
+            start = time.monotonic()
+            self.phase = "input"
+            await self.hid.multi_tap(
+                [point(x, y, self.geometry)], service_id=self.surface, hold=_FAST_TAP_HOLD_S
+            )
+            ack = time.monotonic()
+            self.phase = "result"
+            return Result(
+                (start - begin) * 1000,
+                (ack - start) * 1000,
+                (ack - start) * 1000,
+                self.video.count - count,
+                0.0,
+            )
+        finally:
+            self.stopped = False
+
+    async def focus_and_type_fast(self, x, y, text, *, focus_delay=0.06, paste=False):
+        """Low-latency focus tap + HID text entry without pre/post Vision OCR loops."""
+        if self.stopped or asyncio.current_task() is not self.owner:
+            raise RuntimeError("Session stopped or not owned by this task")
+        begin = time.monotonic()
+        enter = self._entry(text, paste=paste)
+        self.stopped = True
+        try:
+            await self._display(force=False)
+            if self.keyboard is None:
+                self.keyboard = await self.hid.create_keyboard_service()
+            if self.before_input:
+                reason = self.before_input()
+                if reason:
+                    raise GuardMiss(reason)
+            count = self.video.count
+            start = time.monotonic()
+            self.phase = "input"
+            await self.hid.multi_tap(
+                [point(x, y, self.geometry)], service_id=self.surface, hold=_FAST_TAP_HOLD_S
+            )
+            if focus_delay > 0:
+                await asyncio.sleep(focus_delay)
+            # Stop may have arrived while focus was moving.
+            if self.before_input:
+                reason = self.before_input()
+                if reason:
+                    raise GuardMiss(reason)
+            await enter()
+            ack = time.monotonic()
+            self.phase = "result"
+            return Result(
+                (start - begin) * 1000,
+                (ack - start) * 1000,
+                (ack - start) * 1000,
+                self.video.count - count,
+                0.0,
+            )
+        finally:
+            self.stopped = False
 
     async def tap_on(self, at, *, ready, guard_timeout=None):
         """Tap where `at` finds its target on the guard screen. None withholds input."""

@@ -3,6 +3,31 @@
 FIELDS = {"app", "label", "guard", "expect", "when", "absent", "text", "near"}
 
 
+def semantic_target(step):
+    return step.get("op") in ("tap", "type") and any(
+        step.get(k) for k in ("ref", "role", "exact_label", "identifier", "within")
+    )
+
+
+def checked_expectation(step):
+    """Choose the result checker before sending input, including in direct engine calls."""
+    condition = step.get("expect")
+    if not isinstance(condition, dict):
+        return step
+    if not condition or any(not isinstance(v, str) or not v.strip() for v in condition.values()):
+        raise ValueError("Provide a nonblank expectation")
+    if "absent" in step or "remember_box" in step:
+        raise ValueError("Do not combine structured expect with absent or remember_box")
+    if semantic_target(step):
+        return step
+    if set(condition) != {"absent"} or step.get("op") not in ("tap", "type", "observe", "wait_for", "swipe", "launch"):
+        raise ValueError("Use text or absent for this action. Structured control checks require a semantic tap or type")
+    # Use the existing disappearance wait, which also rejects unreadable screens.
+    action = dict(step)
+    action["absent"] = action.pop("expect")["absent"]
+    return action
+
+
 def bind(request):
     if "inputs" not in request:
         return request
@@ -15,7 +40,7 @@ def bind(request):
         step = step.copy()
         for key in FIELDS & step.keys():
             token = step[key]
-            if token.startswith("$") and token[1:].isdigit():
+            if isinstance(token, str) and token.startswith("$") and token[1:].isdigit():
                 if token not in slots:
                     raise ValueError("Missing input")
                 step[key] = slots[token]
@@ -68,7 +93,7 @@ def reusable(steps):
         copy = step.copy()
         for key in sorted(FIELDS & step.keys()):
             token = step[key]
-            if token.startswith("$") and token[1:].isdigit():
+            if isinstance(token, str) and token.startswith("$") and token[1:].isdigit():
                 copy[key] = slots.setdefault(token, f"${len(slots)+1}")
         output.append(copy)
     return {"steps": output, **({"required_inputs": len(slots)} if slots else {})}

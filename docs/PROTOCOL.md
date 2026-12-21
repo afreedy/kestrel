@@ -29,6 +29,13 @@ When `task.stop` arrives on the immediate lane:
 | `task.stop` | Instant interruption | `reason` (optional), `turn_id` (optional) |
 | `preview.configure` | Enable, disable, or tune preview stream | `enabled`, `max_fps` (`1..30`), `quality` (`30..95`), `transport` (`"ndjson"` \| `"socket"` \| `"both"`) |
 | `device.doctor` | Run host and device diagnostics | `offline` (bool), `transport` (`"auto"` \| `"usb"` \| `"wifi"`) |
+| `task.pause` | Pause execution lane before next queued action (Stop still overrides) | `request_id`, `reason` (optional) |
+| `task.resume` | Resume paused execution lane | `request_id` |
+| `voice.transcript` | Submit partial or final speech transcript for local commands, speculation, or correction | `request_id`, `text`, `is_final` (bool) |
+| `stream.delta` | Feed streamed model text chunk for completed-line action parsing | `request_id`, `turn_id`, `delta`, `observation_id` (optional) |
+| `stream.finish` | Finalize active action stream and drop incomplete trailing fragments | `request_id`, `turn_id` |
+| `handoff.request` | Transfer control between `mac`, `phone`, `idle`, or `manual` after stopping and fresh observation | `request_id`, `target_owner`, `fresh_observation_id`, `input_reconciled`, `explicit_handback` |
+| `handoff.complete` | Alias for completing a verified control transfer | `request_id`, `target_owner`, `fresh_observation_id` |
 
 ## Engine events (stdout)
 
@@ -47,6 +54,11 @@ When `task.stop` arrives on the immediate lane:
 | `task.stopped` | Response to `task.stop` | `generation`, `reason`, `cancelled_turns`, `discarded_queued` |
 | `action.receipt` | Final outcome of `action.execute` | `request_id`, `session_id`, `turn_id`, `frame_id`, `executed`, `verified`, `uncertain`, `outcome`, `error`, `checkpoint`, `result` |
 | `doctor.report` | Response to `device.doctor` | `report` |
+| `task.paused` | Response to `task.pause` | `request_id`, `session_id`, `reason` |
+| `task.resumed` | Response to `task.resume` | `request_id`, `session_id` |
+| `voice.update` | Response to `voice.transcript` | `request_id`, `handled_locally`, `command`, `interrupted_prior_plan`, `resolved_app`, `permitted_action` |
+| `stream.parsed` | Emitted for each completed line in `stream.delta` / `stream.finish` | `request_id`, `turn_id`, `status`, `reason`, `action`, `generation` |
+| `handoff.state` | Control owner state after `handoff.request` / `handoff.complete` | `owner`, `mac_required`, `manual_takeover`, `last_observation_id`, `generation` |
 | `error` | Malformed command or recoverable failure | `request_id`, `code`, `message`, `recoverable` |
 
 ## UNIX domain socket preview binary frame format

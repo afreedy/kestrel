@@ -6,7 +6,7 @@ Replaces private plugin schema validators with a small self-contained validator.
 
 from .config import ACTIONS, DEFAULT_MS, MAX_MS, needs_review
 from .geometry import DEFAULT_GEOMETRY, MAX_SUPPORTED_HEIGHT, MAX_SUPPORTED_WIDTH, ScreenGeometry
-from .plans import bind
+from .plans import bind, checked_expectation, semantic_target
 from .routines import NAMES, expand
 
 BOOL = {"type": "boolean"}
@@ -37,6 +37,15 @@ def obj(properties: dict, required: list[str] | None = None) -> dict:
 
 def validate_schema(value, schema: dict, path: str = "$") -> None:
     """Strict JSON Schema subset validator for Kestrel action payloads."""
+    if "oneOf" in schema:
+        errors = []
+        for branch in schema["oneOf"]:
+            try:
+                validate_schema(value, branch, path)
+                return
+            except ValueError as exc:
+                errors.append(str(exc))
+        raise ValueError(errors[0] if errors else f"{path}: did not match any schema branch")
     stype = schema.get("type")
     if stype == "boolean":
         if not isinstance(value, bool):
@@ -135,10 +144,16 @@ ALLOWED = {
     "apps": {"query"},
     "read_clipboard": set(),
     "pick": {"frame", "guard", "x", "y", "value", "direction", "max_swipes"},
-    "observe": {"expect", "wait_ms", "stable_ms", "mask_top"},
+    "observe": {"expect", "wait_ms", "stable_ms", "mask_top", "view", "since_observation", "ax"},
     "launch": {"bundle", "app", "expect"},
     "tap": {
         "frame",
+        "ref",
+        "role",
+        "exact_label",
+        "identifier",
+        "state",
+        "within",
         "label",
         "near",
         "region",
@@ -180,6 +195,14 @@ ALLOWED = {
     "type": {
         "clipboard",
         "frame",
+        "ref",
+        "role",
+        "exact_label",
+        "identifier",
+        "state",
+        "within",
+        "mode",
+        "multiline",
         "text",
         "label",
         "near",
@@ -196,7 +219,7 @@ ALLOWED = {
         "field_box",
     },
     "routine": {"routine", "guard", "count", "direction", "label", "text"},
-    "inspect": {"region", "codes", "switches", "label", "x", "y", "to_x", "to_y"},
+    "inspect": {"region", "codes", "switches", "label", "x", "y", "to_x", "to_y", "ref", "subtree", "crop_ref"},
     "control": {
         "action",
         "frame",
@@ -301,8 +324,40 @@ COMMON_PROPS = {
     "guard": string("Optional visible text required on screen (required for strict or navigation)"),
     "navigation": string("Moving media only: second unique exact overlay text. Never for submissions."),
     "strict": BOOL,
-    "expect": string("Optional text expected after action or to wait for"),
-    "text": string("Printable single-line text. Automatic paste requires host consent.", 256),
+    "view": string(
+        "Opt-in observation view. Omit for legacy image + lines.",
+        enum=["legacy", "elements", "image", "combined", "changes_since"],
+    ),
+    "since_observation": string("Prior observation_id for changes_since view", 32),
+    "ax": string(
+        "Optional native accessibility mode for observe",
+        enum=["auto", "off", "snapshot", "dump"],
+    ),
+    "ref": string("Snapshot control reference such as s42:7", 32),
+    "crop_ref": string("Return a safe icon crop for a non-secure control ref", 32),
+    "subtree": BOOL,
+    "role": string("Semantic control role (e.g. button, text_field, switch, sheet)", 48),
+    "exact_label": string("Exact accessible label to match", 256),
+    "identifier": string("Accessibility identifier to match", 256),
+    "within": string("Container, sheet, section, or row context name", 128),
+    "state": obj({"enabled": BOOL, "selected": BOOL, "focused": BOOL}),
+    "mode": string("Text entry mode. Replace requires an empty field.", enum=["replace", "append"]),
+    "multiline": BOOL,
+    "expect": {
+        "oneOf": [
+            string("Optional text expected after action or to wait for"),
+            obj(
+                {
+                    "role": string("Expected semantic role", 48),
+                    "label": string("Expected label", 256),
+                    "value": string("Expected value", 256),
+                    "ref": string("Expected control ref", 32),
+                    "absent": string("Expected text or role to disappear", 256),
+                }
+            ),
+        ]
+    },
+    "text": string("Printable text. Automatic paste requires host consent.", 1000),
     **{
         k: num(0, (MAX_SUPPORTED_WIDTH - 1) if k.endswith("x") else (MAX_SUPPORTED_HEIGHT - 1), "integer")
         for k in ("x", "y", "to_x", "to_y")
@@ -336,14 +391,28 @@ SCHEMA = obj(
 )
 
 
+def _has_semantic_target(step: dict) -> bool:
+    return bool(
+        step.get("ref")
+        or step.get("role")
+        or step.get("exact_label")
+        or step.get("identifier")
+    )
+
+
 def _needs_frame(step: dict) -> bool:
     op = step["op"]
     if step.get("strict") or step.get("navigation"):
         return True
     if op == "tap":
-        return not step.get("label") and not step.get("near")
+        return not step.get("label") and not step.get("near") and not _has_semantic_target(step)
     if op == "type":
-        return not step.get("label") and not step.get("near") and not step.get("focused")
+        return (
+            not step.get("label")
+            and not step.get("near")
+            and not step.get("focused")
+            and not _has_semantic_target(step)
+        )
     return False
 
 
@@ -475,6 +544,8 @@ def validate_box(key: str, box: list[int] | tuple[int, int, int, int], geometry:
 
 def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
     validate_schema(args, SCHEMA)
+    if args.get("op") != "batch":
+        args = checked_expectation(args)
     if args["op"] == "setup":
         if set(args) - {"op", "enable_wifi"}:
             raise ValueError("setup only accepts enable_wifi")
@@ -601,6 +672,7 @@ def validate_step(
     args: dict, *, in_batch: bool = False, step_index: int = 0, geometry: ScreenGeometry = DEFAULT_GEOMETRY,
     verified_request: bool = False,
 ) -> None:
+    args = checked_expectation(args)
     op = args["op"]
     allowed = ALLOWED[op] | {"op"}
     if set(args) - allowed:
@@ -726,6 +798,11 @@ def validate_step(
 
     if args.get("strict") and {"index", "near", "offset_x", "offset_y"} & args.keys():
         raise ValueError("Strict point actions cannot use relocation hints")
+    if semantic_target(args):
+        if {"field_box", "context_box", "authorized", "x", "y", "offset_x", "offset_y", "near", "navigation"} & args.keys():
+            raise ValueError("Keep semantic targets separate from coordinates and verified field actions")
+        if "absent" in args and "expect" in args:
+            raise ValueError("Use one expectation for a semantic action")
     if op in ("tap", "type"):
         has_xy = "x" in args or "y" in args
         if has_xy and not ("x" in args and "y" in args):
@@ -736,15 +813,24 @@ def validate_step(
             raise ValueError("Strict checks cannot use moving-media navigation")
 
     if op == "tap":
-        if not (args.get("label") or args.get("near") or ("x" in args and "y" in args)):
-            raise ValueError("tap requires label, near, or x and y")
-        if args.get("strict") and not {"frame", "guard", "x", "y"} <= args.keys():
-            raise ValueError("strict tap requires frame, guard, x and y")
+        if not (
+            args.get("label")
+            or args.get("near")
+            or _has_semantic_target(args)
+            or ("x" in args and "y" in args)
+        ):
+            raise ValueError("tap requires label, near, semantic target/ref, or x and y")
+        if args.get("strict") and not (
+            {"frame", "guard", "x", "y"} <= args.keys() or args.get("ref")
+        ):
+            raise ValueError("strict tap requires frame, guard, x and y (or ref)")
         if args.get("navigation") and not {"frame", "guard", "x", "y"} <= args.keys():
             raise ValueError("navigation tap requires frame, guard, x and y")
-        if in_batch and step_index > 0 and not (args.get("label") or args.get("near")):
+        if in_batch and step_index > 0 and not (
+            args.get("label") or args.get("near") or _has_semantic_target(args)
+        ):
             raise ValueError(
-                "Follow-up batch taps require label or near so the bridge can read what it taps. "
+                "Follow-up batch taps require label, near, or semantic selector so the bridge can read what it taps. "
                 "Tap by label, or split the batch at this step"
             )
         if not in_batch and _needs_frame(args) and "frame" not in args:
@@ -757,24 +843,36 @@ def validate_step(
             raise ValueError("Focused typing needs a standalone field point")
         if args.get("focused") and not {"frame", "x", "y", "guard"} <= args.keys():
             raise ValueError("Focused typing requires current frame, guard and field x,y")
+        if args.get("mode") in ("clear", "submit"):
+            raise ValueError("Use a separate reviewed control for clearing or submitting a field")
         if "text" not in args:
             raise ValueError("type requires text")
-        if args.get("clipboard") is False and not args["text"].isascii():
+        raw_text = args.get("text", "")
+        if args.get("clipboard") is False and raw_text and not raw_text.isascii():
             raise ValueError("Unicode input needs clipboard permission")
-        if len(args["text"]) > 256 or not args["text"].isprintable():
-            raise ValueError("Type 1 to 256 printable characters on one line")
+        if raw_text:
+            multiline = bool(args.get("multiline"))
+            valid_chars = all(c.isprintable() or (multiline and c == "\n") for c in raw_text)
+            if len(raw_text) > (1000 if multiline else 256) or not valid_chars:
+                raise ValueError("Type 1 to 256 printable characters on one line")
         if not (
-            args.get("label") or args.get("near") or args.get("focused") or ("x" in args and "y" in args)
+            args.get("label")
+            or args.get("near")
+            or args.get("focused")
+            or _has_semantic_target(args)
+            or ("x" in args and "y" in args)
         ):
             raise ValueError("Use type(label=visible field, text=value) to focus and type, or focused=true with frame, guard, x, y and text")
-        if args.get("strict") and not {"frame", "guard", "x", "y"} <= args.keys():
+        if args.get("strict") and not (
+            {"frame", "guard", "x", "y"} <= args.keys() or args.get("ref")
+        ):
             raise ValueError("strict type requires frame, guard, x and y")
         if (
             in_batch
             and step_index > 0
-            and not (args.get("label") or args.get("near") or args.get("focused"))
+            and not (args.get("label") or args.get("near") or args.get("focused") or _has_semantic_target(args))
         ):
-            raise ValueError("Follow-up batch type requires label, near, or focused=true")
+            raise ValueError("Follow-up batch type requires label, near, semantic target, or focused=true")
         if not in_batch and _needs_frame(args) and "frame" not in args:
             raise ValueError("Coordinate type without label, near or focused requires frame")
         if in_batch and step_index == 0 and _needs_frame(args) and "frame" not in args:
