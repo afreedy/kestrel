@@ -140,6 +140,35 @@ class TestIosHarnessBridgeAndSetup(unittest.TestCase):
             self.assertTrue(out["ok"])
             self.assertEqual(out["steps_completed"], 2)
             self.assertIn("Codex:gpt-6.3-astra:low", out["summary"])
+
+            # Async job mode returns 202 + job_id immediately and completes on GET /v1/harness/jobs/<id>
+            async_body = json.dumps({"goal": "open Settings", "model": "Claude:haiku", "async": True}).encode("utf-8")
+            async_req = urllib.request.Request(
+                f"http://127.0.0.1:{server.port}/v1/harness/run",
+                data=async_body,
+                headers={"Authorization": "Bearer kht_run_tok", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(async_req, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 202)
+                started = json.loads(resp.read().decode("utf-8"))
+            job_id = started["job_id"]
+            final = None
+            import time
+            for _ in range(30):
+                poll_req = urllib.request.Request(
+                    f"http://127.0.0.1:{server.port}/v1/harness/jobs/{job_id}",
+                    headers={"Authorization": "Bearer kht_run_tok"},
+                )
+                with urllib.request.urlopen(poll_req, timeout=3.0) as resp:
+                    cur = json.loads(resp.read().decode("utf-8"))
+                if cur["status"] != "running":
+                    final = cur
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(final)
+            self.assertEqual(final["status"], "completed")
+            self.assertTrue(final["ok"])
         finally:
             server.stop()
 

@@ -119,6 +119,7 @@ class HarnessBridgeRuntime:
         self._active_proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
         self._active_worker: Any | None = None
+        self._jobs: dict[str, dict[str, Any]] = {}
 
     def authorize(self, auth_header: str | None) -> bool:
         expected = self.config.token.strip()
@@ -201,7 +202,69 @@ class HarnessBridgeRuntime:
             out["reasoning_effort"] = reasoning
         return out
 
-    def run_goal(self, request_body: dict[str, Any]) -> dict[str, Any]:
+    def start_job(self, request_body: dict[str, Any]) -> dict[str, Any]:
+        """Start a non-blocking Mac-driven phone job and return its initial job record."""
+        goal = str(request_body.get("goal") or "").strip()
+        if not goal:
+            raise ValueError("Missing 'goal'")
+        job_id = "job_" + secrets.token_hex(6)
+        record: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "running",
+            "ok": None,
+            "goal": goal,
+            "current_step": "Starting on Mac...",
+            "summary": "",
+            "steps_completed": 0,
+        }
+        with self._active_proc_lock:
+            self._jobs[job_id] = record
+            if len(self._jobs) > 32:
+                oldest = next(iter(self._jobs))
+                self._jobs.pop(oldest, None)
+
+        def _update(step_text: str, steps: int) -> None:
+            with self._active_proc_lock:
+                if job_id in self._jobs:
+                    self._jobs[job_id]["current_step"] = step_text
+                    self._jobs[job_id]["steps_completed"] = steps
+
+        def _worker() -> None:
+            try:
+                res = self.run_goal(request_body, on_step=_update)
+                with self._active_proc_lock:
+                    if job_id in self._jobs:
+                        ok = bool(res.get("ok"))
+                        self._jobs[job_id].update(
+                            {
+                                "status": "completed" if ok else ("stopped" if self._cancel_event.is_set() else "failed"),
+                                "ok": ok,
+                                "summary": str(res.get("summary") or res.get("error") or ""),
+                                "current_step": str(res.get("summary") or ("Done" if ok else "Failed")),
+                                "steps_completed": int(res.get("steps_completed") or 0),
+                            }
+                        )
+            except Exception as exc:
+                with self._active_proc_lock:
+                    if job_id in self._jobs:
+                        self._jobs[job_id].update(
+                            {
+                                "status": "failed",
+                                "ok": False,
+                                "summary": str(exc),
+                                "current_step": str(exc),
+                            }
+                        )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return dict(record)
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._active_proc_lock:
+            rec = self._jobs.get(job_id)
+            return dict(rec) if rec is not None else None
+
+    def run_goal(self, request_body: dict[str, Any], *, on_step: Any | None = None) -> dict[str, Any]:
         """Execute a full phone goal through either a custom executor command or Kestrel's Mac engine."""
         self._cancel_event.clear()
         goal = str(request_body.get("goal") or "").strip()
@@ -230,6 +293,8 @@ class HarnessBridgeRuntime:
                 if self._cancel_event.is_set():
                     return {"ok": False, "summary": "Stopped by owner.", "steps_completed": steps_completed}
 
+                if on_step:
+                    on_step("Reading iPhone screen...", steps_completed)
                 obs = worker.request({"op": "observe", "view": "elements"})
                 if obs.get("error"):
                     obs = worker.request({"op": "observe"})
@@ -242,6 +307,8 @@ class HarnessBridgeRuntime:
 
                 frame_id = str(obs.get("frame") or "")
                 summary = self._format_kestrel_observation(obs)
+                if on_step:
+                    on_step(f"Planning with {model or self.config.name}...", steps_completed)
                 planned = self.plan(
                     {
                         "goal": goal,
@@ -273,12 +340,15 @@ class HarnessBridgeRuntime:
                     history.append(f"inspect ({rationale})")
                     continue
 
+                step_label = f"{op} {step.get('target') or step.get('text') or step.get('direction') or ''}".strip()
+                if on_step:
+                    on_step(step_label, steps_completed)
                 res = worker.request(action_req)
                 if res.get("error"):
                     history.append(f"{op} failed: {res.get('error')}")
                     continue
                 steps_completed += 1
-                history.append(f"{op} {step.get('target') or step.get('text') or step.get('direction') or ''}".strip())
+                history.append(step_label)
 
             return {
                 "ok": True,
@@ -526,11 +596,14 @@ class HarnessBridgeServer:
 
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
                 raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
 
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
@@ -542,6 +615,14 @@ class HarnessBridgeServer:
                     return
                 if path == "/v1/harness/info":
                     self._send_json(200, runtime.info_payload())
+                    return
+                if path.startswith("/v1/harness/jobs/"):
+                    job_id = path.split("/v1/harness/jobs/", 1)[1].strip("/")
+                    job = runtime.get_job(job_id)
+                    if job is None:
+                        self._send_json(404, {"error": "job_not_found"})
+                    else:
+                        self._send_json(200, job)
                     return
                 self._send_json(404, {"error": "not_found"})
 
@@ -562,8 +643,12 @@ class HarnessBridgeServer:
                     return
                 if path == "/v1/harness/run":
                     try:
-                        res = runtime.run_goal(body)
-                        self._send_json(200, res)
+                        if body.get("async"):
+                            rec = runtime.start_job(body)
+                            self._send_json(202, rec)
+                        else:
+                            res = runtime.run_goal(body)
+                            self._send_json(200, res)
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})
                     return

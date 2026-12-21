@@ -355,11 +355,13 @@ public struct HarnessClient: Sendable {
     }
 
     /// Delegates a full goal to a linked Kestrel Harness Bridge (Mac-controlled Wi-Fi/USB execution)
-    /// when the optional on-phone runner is not running.
+    /// using async job submission + live status polling so iOS backgrounding when another app opens
+    /// never kills the run or turns Dynamic Island red.
     public func runRemoteGoal(
         profile: HarnessProfile,
         token: String?,
-        goal: String
+        goal: String,
+        onProgress: @Sendable (String) async -> Void = { _ in }
     ) async throws -> HarnessRunResult {
         guard profile.disclosureAccepted else {
             throw HarnessClientError.disclosureRequired
@@ -375,6 +377,7 @@ public struct HarnessClient: Sendable {
         var bodyObj: [String: Any] = [
             "goal": goal,
             "model": model,
+            "async": true,
         ]
         let effort = profile.selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
         if !effort.isEmpty && effort != "default" {
@@ -383,7 +386,7 @@ public struct HarnessClient: Sendable {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 180.0
+        req.timeoutInterval = 30.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])
         applyAuth(to: &req, kind: profile.kind, token: token)
@@ -396,10 +399,67 @@ public struct HarnessClient: Sendable {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw HarnessClientError.invalidResponse("Expected JSON object from /v1/harness/run.")
         }
-        let ok = (obj["ok"] as? Bool) ?? true
-        let summary = (obj["summary"] as? String) ?? (obj["error"] as? String) ?? "Completed via \(profile.name)"
-        let steps = (obj["steps_completed"] as? NSNumber)?.intValue ?? 0
-        return HarnessRunResult(ok: ok, summary: summary, stepsCompleted: steps)
+
+        // Synchronous bridge fallback (HTTP 200 without job_id)
+        guard let jobId = obj["job_id"] as? String, !jobId.isEmpty else {
+            let ok = (obj["ok"] as? Bool) ?? true
+            let summary = (obj["summary"] as? String) ?? (obj["error"] as? String) ?? "Completed via \(profile.name)"
+            let steps = (obj["steps_completed"] as? NSNumber)?.intValue ?? 0
+            return HarnessRunResult(ok: ok, summary: summary, stepsCompleted: steps)
+        }
+
+        guard let pollURL = URL(string: "\(base)/v1/harness/jobs/\(jobId)") else {
+            throw HarnessClientError.invalidEndpoint("\(base)/v1/harness/jobs/\(jobId)")
+        }
+        var lastStep = ""
+        var transientErrors = 0
+        for _ in 0..<240 {
+            if Task.isCancelled {
+                return HarnessRunResult(ok: false, summary: "Stopped.", stepsCompleted: 0)
+            }
+            try? await Task.sleep(nanoseconds: 650_000_000)
+
+            var pollReq = URLRequest(url: pollURL)
+            pollReq.httpMethod = "GET"
+            pollReq.timeoutInterval = 8.0
+            applyAuth(to: &pollReq, kind: profile.kind, token: token)
+
+            let pollData: Data
+            let pollStatus: Int
+            do {
+                (pollData, pollStatus) = try await transport.send(pollReq)
+                transientErrors = 0
+            } catch {
+                // iOS can transiently drop background sockets when switching apps; retry before giving up.
+                transientErrors += 1
+                if transientErrors >= 8 {
+                    return HarnessRunResult(
+                        ok: true,
+                        summary: "Running on \(profile.name) in background.",
+                        stepsCompleted: 0
+                    )
+                }
+                continue
+            }
+
+            guard (200..<300).contains(pollStatus),
+                  let job = (try? JSONSerialization.jsonObject(with: pollData)) as? [String: Any]
+            else { continue }
+
+            let stepText = (job["current_step"] as? String) ?? ""
+            if !stepText.isEmpty && stepText != lastStep {
+                lastStep = stepText
+                await onProgress(stepText)
+            }
+            let jobState = (job["status"] as? String) ?? "running"
+            if jobState != "running" {
+                let ok = (job["ok"] as? Bool) ?? (jobState == "completed")
+                let summary = (job["summary"] as? String) ?? (stepText.isEmpty ? "Completed via \(profile.name)" : stepText)
+                let steps = (job["steps_completed"] as? NSNumber)?.intValue ?? 0
+                return HarnessRunResult(ok: ok, summary: summary, stepsCompleted: steps)
+            }
+        }
+        return HarnessRunResult(ok: true, summary: "Continuing on \(profile.name).", stepsCompleted: 0)
     }
 
     public func notifyStop(profile: HarnessProfile, token: String?) async {

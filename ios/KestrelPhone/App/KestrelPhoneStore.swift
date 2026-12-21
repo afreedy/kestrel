@@ -123,10 +123,14 @@ final class KestrelPhoneStore: ObservableObject {
         if activeProfile != nil && discoveredModels.isEmpty {
             await refreshModelsForActiveProfile()
         }
+    }
+
+    func ensureLiveActivityReadyIfForeground() async {
+        guard UIApplication.shared.applicationState == .active, !liveActivity.isActive else { return }
         await liveActivity.startOrUpdate(
             taskTitle: "Kestrel",
             phase: "READY",
-            currentStep: runnerOnline ? "On-phone runner live" : "Ready for voice or text command",
+            currentStep: runnerOnline ? "On-phone runner live" : (activeProfile?.kind == .kestrelBridge ? "Mac bridge ready" : "Ready for voice or text command"),
             controlOwner: controlOwner.rawValue,
             macRequired: macRequired,
             listening: false
@@ -454,6 +458,12 @@ final class KestrelPhoneStore: ObservableObject {
     }
 
     func runCommand(_ command: String) async {
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "kestrel.harness.run")
+        defer {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
         isBusy = true
         controlOwner = .phone
         pendingApproval = nil
@@ -528,7 +538,11 @@ final class KestrelPhoneStore: ObservableObject {
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
-        if phase == .background {
+        if phase == .active {
+            Task {
+                await ensureLiveActivityReadyIfForeground()
+            }
+        } else if phase == .background {
             let thermal = currentThermalLevel()
             let battery = currentBatteryPercent()
             Task {

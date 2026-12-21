@@ -384,7 +384,12 @@ public actor PhoneTaskOrchestrator {
                 let effortSuffix = profile.selectedReasoningEffort.isEmpty ? "" : " · \(profile.selectedReasoningEffort)"
                 await onProgress("Running via \(profile.name) (\(profile.selectedModel)\(effortSuffix))...")
                 do {
-                    let result = try await harnessClient.runRemoteGoal(profile: profile, token: token, goal: goal)
+                    let result = try await harnessClient.runRemoteGoal(
+                        profile: profile,
+                        token: token,
+                        goal: goal,
+                        onProgress: onProgress
+                    )
                     completedStepLabels = result.stepsCompleted > 0 ? Array(repeating: "step", count: result.stepsCompleted) : []
                     if result.ok {
                         return recordCompletion(
