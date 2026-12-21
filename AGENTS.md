@@ -1,6 +1,6 @@
 # Working on Kestrel
 
-For authorized iPhone tasks, follow [the Kestrel skill](skills/kestrel/SKILL.md). Repository work and offline tests do not require phone access.
+For authorized iPhone tasks, follow [the Kestrel skill](skills/kestrel/SKILL.md). Keep default Mirror capture and batch all predictable navigation and typing up to the first decision or review. Repository work and offline tests do not require phone access.
 
 The MCP server sends its own instructions. Keep common advice in [guidance.py](src/kestrel/guidance.py), approval routing and examples in [mcp_server.py](src/kestrel/mcp_server.py), and Finder setup wording in [doctor.py](src/kestrel/doctor.py). Keep detailed examples in `op=help` so routine calls stay short. Check examples against the live input schema and validator.
 

@@ -312,17 +312,18 @@ STEP_SCHEMA = obj({"op": string(enum=[*STEP_OPS, "wait_for"]), **COMMON_PROPS}, 
 
 SCHEMA = obj(
     {
-        "op": string(enum=list(OPS)),
+        "op": string("Default to batch for the longest predictable path. Keep consequential actions separate.", enum=list(OPS)),
         "recipient": string("prepare_message only. Exact visible recipient, excluding the mute icon."),
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
-        "capture": string("Set at session start", enum=["video", "still"]),
+        "capture": string("Omit for default Mirror video on USB and Wi-Fi. Use still at session start for playback checks.", enum=["video", "still"]),
         "close": BOOL,
         **COMMON_PROPS,
         "inputs": {"type": "array", "items": string(), "minItems": 1, "maxItems": 12},
         "final_only": {**BOOL, "description": "Batch defaults to final image plus all receipts unless collecting. Set false for intermediate images."},
         "anticipate": BOOL,
-        "steps": {"type": "array", "items": STEP_SCHEMA, "minItems": 1},
+        "steps": {"type": "array", "items": STEP_SCHEMA, "minItems": 1,
+                  "description": "Combine predictable launch, tap, type, swipe and wait steps in one call. Stop at a choice or review. Up to 32 actions including repeats."},
         "budget_ms": {
             **num(1, MAX_MS, "integer"),
             "default": DEFAULT_MS,

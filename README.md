@@ -68,7 +68,9 @@ USB takes priority. Close your session before changing connections. See [Appleâ€
 
 ## Agent guidance
 
-Kestrel sends operating instructions when a client connects and lists the tool. No extra skill installation is required. For example, an agent can open Clock, select Stopwatch and release the phone in one call.
+Kestrel defaults to **Mirror video over USB and Wi-Fi**. Leave `capture` unset for normal tasks. The first result reports the active engine in `startup.engine`.
+
+Kestrel tells agents to batch the longest predictable sequence of navigation, typing and scrolling into one call. The agent checks the final image and each step result, then pauses for decisions or actions that need review. Kestrel sends these instructions when a client connects and lists the tool. No extra skill installation is required. For example, an agent can open Clock, select Stopwatch and release the phone in one call.
 
 ```json
 {"op":"batch","steps":[{"op":"launch","app":"Clock"},{"op":"tap","label":"Stopwatch","region":"bottom"}],"close":true}

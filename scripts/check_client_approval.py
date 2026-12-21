@@ -28,7 +28,7 @@ def main():
              "capabilities": {"elicitation": {"form": {}}}})
         init = read()["result"]
         assert init["serverInfo"]["name"] == "kestrel"
-        assert "op=batch" in init["instructions"]
+        assert "op=batch" in init["instructions"] and "Mirror" in init["instructions"]
         send(method="notifications/initialized")
         send(id=2, method="tools/list")
         tools = read()["result"]["tools"]

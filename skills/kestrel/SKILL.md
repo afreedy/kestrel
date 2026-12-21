@@ -9,7 +9,9 @@ Use the connected server's `kestrel` tool. Some clients prefix the server name. 
 
 ## Start with the task
 
-When the app is known, start with a batch. Skip a separate help call, preliminary screenshot and connection check. For example, to open Stopwatch and leave the phone free afterward, use one call.
+Leave `capture` unset for the default Mirror video on USB and Wi-Fi. If diagnosing capture speed, check `startup.engine` on the first result. The accepted capture values are `video` and `still`.
+
+Batch the longest predictable sequence of launches, taps, typing, scrolling and waits. Plan up to 32 actions including repeated swipes. The default budget is 12 seconds. For a longer predictable path use `budget_ms` up to 25000. Skip a separate help call, preliminary screenshot and connection check. For example, to open Stopwatch and leave the phone free afterward, use one call.
 
 ```json
 {"op":"batch","steps":[{"op":"launch","app":"Clock"},{"op":"tap","label":"Stopwatch","region":"bottom"}],"close":true}

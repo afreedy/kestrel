@@ -26,6 +26,21 @@ class Wired(unittest.IsolatedAsyncioTestCase):
                 )
                 tunnel.__aexit__.assert_awaited_once()
 
+    async def test_normal_capture_selects_mirror_on_both_transports(self):
+        for route, tunnel in (("usb", "wired_tunnel"), ("wifi", "paired_wifi")):
+            with self.subTest(route=route), patch.dict(d.os.environ), patch.dict(d.STARTUP), \
+                    patch.object(d, "device_lock"), patch.object(d, "select_transport", return_value=route), \
+                    patch.object(d, tunnel, return_value=AsyncMock()), patch.object(d, "ready_to_capture", side_effect=AssertionError), \
+                    patch.object(d, "enter_all", return_value=(Mock(), Mock())), patch.object(d, "check_screen", return_value=Mock()), \
+                    patch.object(d, route + "_video", side_effect=RuntimeError("capture selected")) as capture:
+                d.os.environ.pop("KESTREL_USB_CAPTURE", None)
+                d.STARTUP.clear()
+                with self.assertRaisesRegex(RuntimeError, "capture selected"):
+                    async with d.open_phone("paired", False):
+                        self.fail("Unexpected device access")
+                capture.assert_called_once()
+                self.assertEqual(d.STARTUP["engine"], "mirror")
+
     async def test_locked_before_stream(self):
         with patch.dict(d.os.environ, MOBILE_USE_USB_CAPTURE="mirror"), patch.object(
             d, "device_lock"

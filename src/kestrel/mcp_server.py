@@ -28,6 +28,11 @@ SHORT_GUIDE = START + " " + POLICIES["external"]
 EXAMPLES = {
     "navigate": {"op": "batch", "steps": [
         {"op": "launch", "app": "Clock"}, {"op": "tap", "label": "Stopwatch", "region": "bottom"}]},
+    "navigate_and_find": {"op": "batch", "close": True, "steps": [
+        {"op": "launch", "app": "Settings"},
+        {"op": "swipe", "direction": "up", "until": "Accessibility", "max_swipes": 3},
+        {"op": "tap", "label": "Accessibility", "expect": "Display & Text Size"},
+        {"op": "tap", "label": "Display & Text Size"}]},
     "scroll_and_open": {"op": "batch", "steps": [
         {"op": "swipe", "direction": "up", "until": "Accessibility", "max_swipes": 3},
         {"op": "tap", "label": "Accessibility"}]},

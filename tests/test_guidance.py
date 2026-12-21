@@ -24,11 +24,32 @@ class Guidance(unittest.TestCase):
                 self.assertEqual(data["approval_route"], route)
                 self.assertEqual(data["guide"], tool["description"])
                 self.assertTrue(data["guide"].startswith(short))
-                for term in ("op=batch", "type(label,text)", "close=true", phrase):
+                for term in ("op=batch", "Mirror", "all predictable steps", "type(label,text)", "close=true", phrase):
                     self.assertIn(term, short)
+                props = tool["inputSchema"]["properties"]
+                self.assertIn("Mirror", props["capture"]["description"])
+                self.assertEqual(props["capture"]["enum"], ["video", "still"])
+                self.assertIn("one call", props["steps"]["description"])
                 self.assertIn("checkpoint", data["guide"])
                 self.assertIn("check_playback", data["examples"])
                 worker.request.assert_not_called()
+
+    def test_long_path_reaches_worker_in_one_request(self):
+        worker = Mock()
+        worker.request.return_value = {"steps": [], "frame": "end", "transport": "wifi"}
+        server = MCPServer(worker)
+        info = server.handle_call({"arguments": {"op": "help"}})
+        path = json.loads(info["content"][0]["text"])["examples"]["navigate_and_find"]
+        server.interrupts.create_marker("path")
+        self.addCleanup(server.interrupts.finish_marker, "path")
+        result = server.handle_call({"arguments": path, "_batch_id": "path"})
+        self.assertFalse(result["isError"])
+        worker.request.assert_called_once()
+        sent = worker.request.call_args.args[0]
+        self.assertEqual([step["op"] for step in sent["steps"]], ["launch", "swipe", "tap", "tap"])
+        self.assertTrue(sent["final_only"])
+        self.assertNotIn("capture", sent)
+        worker.close.assert_called_once()
 
     def test_wifi_failure_includes_finder_steps(self):
         worker = Mock()
