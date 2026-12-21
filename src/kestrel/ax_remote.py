@@ -1344,8 +1344,9 @@ class RemoteAXClient:
         timeout: float = 4.0,
         max_nodes: int = MAX_NODES,
         max_depth: int = MAX_DEPTH,
+        verify_post: bool = False,
     ) -> AXTreeSnapshot:
-        """Candidate A: explicit bounded AXUserTestingSnapshot with pre/post root validation."""
+        """Candidate A: explicit bounded AXUserTestingSnapshot with input-gen freshness check."""
         async with self._req_lock:
             self.generation += 1
             gen = self.generation
@@ -1371,14 +1372,14 @@ class RemoteAXClient:
                 attribute_type=ATTR_SNAPSHOT,
                 timeout=timeout,
             )
-            # Validate root identity and foreground process did not shift during snapshot
-            root_after = await self.get_application(pid, timeout=min(timeout, 2.0))
-            if root_after.key != root.key:
-                raise RemoteAXError("stale", "AX application root identity changed during snapshot")
-            if probe_pt is not None:
-                hit_after = await self.raw_hit_test(probe_pt, timeout=min(timeout, 2.0))
-                if hit_after.pid != root.pid:
-                    raise RemoteAXError("stale", "Foreground AX process changed during snapshot")
+            if verify_post:
+                root_after = await self.get_application(pid, timeout=min(timeout, 2.0))
+                if root_after.key != root.key:
+                    raise RemoteAXError("stale", "AX application root identity changed during snapshot")
+                if probe_pt is not None:
+                    hit_after = await self.raw_hit_test(probe_pt, timeout=min(timeout, 2.0))
+                    if hit_after.pid != root.pid:
+                        raise RemoteAXError("stale", "Foreground AX process changed during snapshot")
             if self.input_generation != in_gen:
                 raise RemoteAXError("stale", "Input occurred during AX snapshot")
 

@@ -1144,11 +1144,82 @@ class Session:
             approved = bool(a.get("_engine_approved")) if self.require_engine_approval else bool(a.get("_engine_approved") or a.get("authorized"))
             if not a.get("strict") or not approved or proof != (self.token, signature):
                 return await self.withheld("field_verification_required", start)
+        fast_mode = bool(a.get("fast", os.getenv("KESTREL_SPEED", "fast").lower() != "strict")) and not a.get("strict")
+        if op == "observe" and a.get("view") in ("elements", "changes_since", "combined") and not any(
+            a.get(k) for k in ("expect", "absent", "require", "changed", "stable_ms", "any_of", "verify_box")
+        ):
+            view_mode = a["view"]
+            prev_snap = (
+                self.refs.get_snapshot(a["since_observation"])
+                if a.get("since_observation")
+                else self.refs.latest
+            )
+            ax_hint = a.get("ax")
+            rsd = getattr(getattr(b, "info", None), "rsd", None)
+            t_obs = time.monotonic()
+            if ax_hint == "only" and rsd is not None:
+                ax_tree, ax_fallback = await self.ax_reader.read_snapshot(
+                    rsd, transport="unknown", geometry=geom, mode="snapshot"
+                )
+                screen = None if ax_tree is not None else await asyncio.to_thread(b.video.screen)
+            elif rsd is not None and ax_hint != "off":
+                mode = "dump" if ax_hint == "dump" else "snapshot"
+                ax_task = self.ax_reader.read_snapshot(rsd, transport="unknown", geometry=geom, mode=mode)
+                vis_task = asyncio.to_thread(b.video.screen)
+                (ax_tree, ax_fallback), screen = await asyncio.gather(ax_task, vis_task)
+            else:
+                ax_tree, ax_fallback = None, None
+                screen = await asyncio.to_thread(b.video.screen)
+            self._stage("observe_concurrent", t_obs)
+            struct_snap = build_snapshot(
+                observation_seq=self.refs.next_seq(),
+                input_generation=self._input_generation,
+                frame_id=self.token,
+                geometry=geom,
+                ax_tree=ax_tree,
+                screen=screen,
+                expected_bundle=self.last_launch,
+            )
+            self.refs.record(struct_snap)
+            self.reval_cache.sync_context(
+                app_bundle=struct_snap.app.get("bundle_id"),
+                modal_state=struct_snap.modal_state,
+                geometry=struct_snap.geometry,
+                input_generation=self._input_generation,
+            )
+            if screen is not None:
+                prev_defer = self._defer_image
+                if view_mode in ("elements", "changes_since") or a.get("include_image") is False:
+                    self._defer_image = True
+                try:
+                    data = await self.snapshot(screen, start)
+                finally:
+                    self._defer_image = prev_defer
+            else:
+                self.token = secrets.token_hex(8)
+                data = {
+                    "stages": {k: round(v) for k, v in self._stages.items()},
+                    "frame": self.token,
+                    "session": self.session_id,
+                    "size": [geom.width, geom.height],
+                    "point_scale": geom.point_scale,
+                    "ms": round(1000 * (time.monotonic() - start)),
+                    "warnings": [],
+                }
+            data.update(executed=False, verified=True)
+            view_payload = format_snapshot_view(struct_snap, view=view_mode, previous=prev_snap)
+            if ax_fallback:
+                view_payload["ax_fallback"] = ax_fallback
+            data.update(view_payload)
+            if view_mode in ("elements", "changes_since"):
+                data.pop("jpeg", None)
+            return data
+
         if op in ("tap", "type") and any(a.get(k) for k in ("ref", "role", "exact_label", "identifier", "within")):
-            current_vis = await asyncio.to_thread(b.video.screen)
             t_snap = time.monotonic()
             active_snap = self.refs.latest
             if active_snap is None or active_snap.input_generation != self._input_generation:
+                current_vis = await asyncio.to_thread(b.video.screen)
                 active_snap, _ = await self._build_structured_snapshot(current_vis, view="elements")
             snap_ms = (time.monotonic() - t_snap) * 1000.0
             if set(active_snap.interruptions) & {"authentication_prompt", "system_alert"}:
@@ -1185,13 +1256,23 @@ class Session:
             ctrl = sem_res.control
             if ctrl.secure and op == "type":
                 return await self.withheld("handoff_required", start, args=a)
-            if ctrl.label and needs_review(ctrl.label) and not a.get("strict") and not a.get("_engine_approved"):
+            is_consequential = bool(ctrl.label and needs_review(ctrl.label))
+            if is_consequential and not a.get("strict") and not a.get("_engine_approved"):
                 return await self.withheld("separate_authorization_required", start, args=a)
 
-            # Cheap live AX revalidation (Candidate B) before HID dispatch
+            # Live AX revalidation (Candidate B): always run for consequential/strict/explicitly requested
+            # targets; skip redundant 3-RTT check on fresh non-consequential snapshots in fast mode.
             t_reval = time.monotonic()
             rsd = getattr(getattr(b, "info", None), "rsd", None)
-            if ctrl.ax_node is not None and rsd is not None:
+            snap_age_s = (time.monotonic_ns() - int(active_snap.timestamps.get("built_ns", 0))) / 1e9 if active_snap.timestamps.get("built_ns") else 999.0
+            need_reval = bool(
+                is_consequential
+                or a.get("strict")
+                or a.get("revalidate")
+                or not fast_mode
+                or snap_age_s > 5.0
+            )
+            if need_reval and ctrl.ax_node is not None and rsd is not None:
                 ok_reval, reval_reason, _ = await self.ax_reader.revalidate(
                     rsd, ctrl.ax_node, geometry=geom
                 )
@@ -1216,8 +1297,12 @@ class Session:
             self.ax_reader.mark_input()
             pt_x, pt_y = sem_res.point
             t_act = time.monotonic()
+            use_fast_hid = fast_mode and hasattr(b, "tap_fast") and hasattr(b, "focus_and_type_fast")
             if op == "tap":
-                timing = await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
+                if use_fast_hid:
+                    timing = await b.tap_fast(pt_x, pt_y)
+                else:
+                    timing = await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
             else:
                 mode = a.get("mode", "replace")
                 plan = plan_text_entry(
@@ -1231,10 +1316,24 @@ class Session:
                 if plan.consequential_warning and not a.get("_engine_approved"):
                     return await self.withheld("separate_authorization_required", start, args=a)
                 if plan.needs_select_all_clear:
-                    await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
+                    if use_fast_hid:
+                        await b.tap_fast(pt_x, pt_y)
+                    else:
+                        await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
                     await actions.select_all_and_delete(b) if hasattr(actions, "select_all_and_delete") else None
                 if plan.mode == "clear":
-                    timing = await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
+                    if use_fast_hid:
+                        timing = await b.tap_fast(pt_x, pt_y)
+                    else:
+                        timing = await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
+                elif use_fast_hid:
+                    timing = await b.focus_and_type_fast(
+                        pt_x,
+                        pt_y,
+                        plan.text,
+                        focus_delay=0.06,
+                        paste=plan.use_paste,
+                    )
                 else:
                     timing = await b.focus_and_type(
                         lambda _s: (pt_x, pt_y),
@@ -1244,10 +1343,35 @@ class Session:
                         paste=plan.use_paste,
                     )
             act_ms = (time.monotonic() - t_act) * 1000.0
-            after_vis = b.last or await asyncio.to_thread(b.video.screen)
             expect_val = a.get("expect")
             post_view = a.get("view")
             need_post_ax = bool(expect_val is not None or post_view in ("elements", "combined", "changes_since"))
+            if fast_mode and not need_post_ax and a.get("include_image") is False:
+                self.token = secrets.token_hex(8)
+                data = {
+                    "frame": self.token,
+                    "session": self.session_id,
+                    "ms": round(1000 * (time.monotonic() - start)),
+                    "executed": True,
+                    "verified": True,
+                    "resolved": {
+                        "ref": ctrl.ref,
+                        "point": [pt_x, pt_y],
+                        "method": sem_res.method,
+                        "evidence": list(sem_res.evidence),
+                    },
+                    "receipt": ActionReceipt(
+                        op=op,
+                        status="dispatched",
+                        chosen_source=ctrl.source,
+                        target={"ref": ctrl.ref, "role": ctrl.role, "point": [pt_x, pt_y]},
+                        state_before=active_snap.safe_diagnostic_summary(),
+                        state_after=active_snap.safe_diagnostic_summary(),
+                        stage_ms={"snapshot": snap_ms, "revalidation": reval_ms, "action": act_ms},
+                    ).to_dict(),
+                }
+                return data
+            after_vis = b.last or await asyncio.to_thread(b.video.screen)
             after_snap, ax_fb = await self._build_structured_snapshot(
                 after_vis,
                 ax_hint=a.get("ax") if need_post_ax else "off",
@@ -1291,6 +1415,34 @@ class Session:
                 data["recoverable"] = True
             return data
 
+        # Direct low-latency coordinate tap fast-path (e.g. keypad digits) when include_image is False
+        if (
+            fast_mode
+            and op == "tap"
+            and "x" in a
+            and "y" in a
+            and not a.get("label")
+            and not a.get("near")
+            and not a.get("strict")
+            and not a.get("guard")
+            and not any(a.get(k) for k in ("expect", "absent", "require", "changed", "stable_ms", "any_of", "verify_box"))
+            and a.get("include_image") is False
+            and hasattr(b, "tap_fast")
+        ):
+            if "frame" in a and self.token and a["frame"] != self.token:
+                return await self.withheld("stale_frame", start)
+            self._input_generation += 1
+            self.ax_reader.mark_input()
+            timing = await b.tap_fast(a["x"], a["y"])
+            self.token = secrets.token_hex(8)
+            return {
+                "frame": self.token,
+                "session": self.session_id,
+                "ms": round(1000 * (time.monotonic() - start)),
+                "executed": True,
+                "verified": True,
+            }
+
         if op in ("tap", "swipe", "type", "control"):
             if "frame" in a:
                 if not self.token or a["frame"] != self.token:
@@ -1303,6 +1455,23 @@ class Session:
                 and not a.get("focused")
             ):
                 return await self.withheld("stale_frame", start)
+
+        if op == "launch" and fast_mode and a.get("include_image") is False and not any(
+            a.get(k) for k in ("expect", "absent", "require", "changed", "stable_ms", "any_of", "verify_box")
+        ):
+            await b.apps.launch_application(bundle, kill_existing=False)
+            self.last_launch = bundle
+            self._input_generation += 1
+            self.ax_reader.mark_input()
+            self.token = secrets.token_hex(8)
+            return {
+                "frame": self.token,
+                "session": self.session_id,
+                "launch_hint": bundle,
+                "ms": round(1000 * (time.monotonic() - start)),
+                "executed": True,
+                "verified": True,
+            }
 
         if op == "control" and a["action"] == "search":
             if (

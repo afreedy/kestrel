@@ -494,6 +494,8 @@ async def _run_suite_worker(mode: str) -> dict[str, Any]:
                     if r.get("error"):
                         w3_errors.append(f"{k}:{r.get('error')}")
                         return False
+                    if upgraded:
+                        await asyncio.sleep(0.03)
                 return True
 
             await clear_calc()

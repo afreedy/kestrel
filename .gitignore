@@ -9,4 +9,5 @@ dist/
 *.sock
 .DS_Store
 .build/
+*.xcodeproj/
 src/kestrel/native/phone-stream
