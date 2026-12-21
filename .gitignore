@@ -8,4 +8,5 @@ dist/
 *.sqlite3
 *.sock
 .DS_Store
+.build/
 src/kestrel/native/phone-stream

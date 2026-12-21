@@ -1,0 +1,52 @@
+#if os(iOS)
+import ActivityKit
+import AppIntents
+import Foundation
+
+public struct KestrelActivityAttributes: ActivityAttributes {
+    public struct ContentState: Codable, Hashable {
+        public var phase: String
+        public var currentStep: String
+        public var controlOwner: String
+        public var macRequired: Bool
+        public var listening: Bool
+        public var countdownSeconds: Int?
+
+        public init(
+            phase: String,
+            currentStep: String,
+            controlOwner: String,
+            macRequired: Bool,
+            listening: Bool,
+            countdownSeconds: Int? = nil
+        ) {
+            self.phase = phase
+            self.currentStep = currentStep
+            self.controlOwner = controlOwner
+            self.macRequired = macRequired
+            self.listening = listening
+            self.countdownSeconds = countdownSeconds
+        }
+    }
+
+    public var taskTitle: String
+    public init(taskTitle: String) { self.taskTitle = taskTitle }
+}
+
+public extension Notification.Name {
+    static let kestrelPhoneStopRequested = Notification.Name("kestrel.phone.stopRequested")
+}
+
+/// Always-available Stop button inside Live Activity and Dynamic Island (Item 38).
+public struct StopKestrelLiveActivityIntent: LiveActivityIntent {
+    public static var title: LocalizedStringResource = "Stop Kestrel"
+    public static var isDiscoverable: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        NotificationCenter.default.post(name: .kestrelPhoneStopRequested, object: nil)
+        return .result()
+    }
+}
+#endif

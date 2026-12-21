@@ -99,6 +99,18 @@ def _cmd_engine(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_runner(args: argparse.Namespace) -> int:
+    from .runner import diagnose_runner_setup
+    report = diagnose_runner_setup(host=args.host, port=args.port)
+    if args.json:
+        _print_json(report)
+    else:
+        print(f"Optional Kestrel runner status: {report['status']} (required for Mac control: no)")
+        for lim in report["limitations_before_setup"]:
+            print(f"  - {lim}")
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     mcp_main(approvals=_args.approvals)
     return 0
@@ -189,6 +201,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_stream.add_argument("--quality", type=int, default=75, help="JPEG quality (30-95).")
     p_stream.add_argument("--duration", type=float, default=None, help="Optional seconds to stream before exiting.")
     p_stream.set_defaults(func=_cmd_stream)
+
+    p_run = sub.add_parser("runner", help="Inspect optional Kestrel on-device runner status, prerequisites, and setup guidance.")
+    p_run.add_argument("--host", default="127.0.0.1", help="Runner host (loopback default).")
+    p_run.add_argument("--port", type=int, default=8200, help="Runner port.")
+    p_run.add_argument("--json", action="store_true", help="Output JSON.")
+    p_run.set_defaults(func=_cmd_runner)
 
     p_ver = sub.add_parser("version", help="Print version, protocol version, and build fingerprint.")
     p_ver.add_argument("--json", action="store_true", help="Output JSON.")

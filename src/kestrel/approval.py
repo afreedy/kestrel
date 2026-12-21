@@ -57,9 +57,12 @@ class ApprovalRecord:
     status: ApprovalStatus = "pending"
     decided_at: float | None = None
     invalidation_reason: str | None = None
+    recipient: str | None = None
+    countdown_ms: int = 0
+    requires_affirmative: bool = True
 
     def to_event(self) -> dict:
-        return {
+        out = {
             "approval_id": self.approval_id,
             "session_id": self.session_id,
             "frame_id": self.frame_id,
@@ -69,9 +72,15 @@ class ApprovalRecord:
             "target": self.target,
             "content": self.content,
             "status": self.status,
+            "requires_affirmative": self.requires_affirmative,
             "expires_in_ms": max(0, round((self.expires_at - time.monotonic()) * 1000)),
             **({"invalidation_reason": self.invalidation_reason} if self.invalidation_reason else {}),
         }
+        if self.recipient is not None:
+            out["recipient"] = self.recipient
+        if self.countdown_ms > 0:
+            out["countdown_ms"] = self.countdown_ms
+        return out
 
 
 def strip_untrusted_authorization(action: dict) -> dict:
@@ -94,7 +103,13 @@ def action_fingerprint(action: dict) -> str:
     normalized_op = "tap" if op == "verified_tap" else op
     keys = (
         "action",
+        "ref",
         "label",
+        "exact_label",
+        "identifier",
+        "within",
+        "recipient",
+        "mode",
         "guard",
         "text",
         "x",
@@ -157,13 +172,14 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
         )
 
     if op == "tap":
-        label = action.get("label") or ""
+        label = action.get("exact_label") or action.get("label") or ""
         if label and needs_review(label):
             return ApprovalRequirement(
                 required=True,
                 reason="consequential_control",
                 summary=f"Tap '{label}'",
-                target=action.get("guard") or label,
+                target=action.get("recipient") or action.get("guard") or label,
+                content=action.get("text"),
             )
         if screen is not None and "x" in action and "y" in action:
             overlaps = overlapping_lines(screen, (action["x"], action["y"]), pad=8)
@@ -182,6 +198,15 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
                 summary=f"Strict tap at ({action.get('x')}, {action.get('y')}) guarded by '{action.get('guard', '')}'",
                 target=f"{action.get('guard') or action.get('label') or 'Screen'} @ ({action.get('x')}, {action.get('y')})",
             )
+
+    if op == "type" and action.get("mode") == "submit":
+        return ApprovalRequirement(
+            required=True,
+            reason="consequential_return_submit",
+            summary=f"Submit text in '{action.get('label') or action.get('ref') or 'field'}'",
+            target=action.get("recipient") or action.get("guard") or action.get("label") or "field",
+            content=action.get("text"),
+        )
 
     if op == "control" and action.get("action") in CONSEQUENTIAL_CONTROLS:
         act = action["action"]
@@ -207,13 +232,14 @@ class ApprovalManager:
 
     def request_approval(
         self,
-        *,
         session_id: str,
         frame_id: str,
         action: dict,
-        screen,
+        screen=None,
         requirement: ApprovalRequirement | None = None,
         ttl_s: float | None = None,
+        recipient: str | None = None,
+        countdown_ms: int = 0,
     ) -> ApprovalRecord:
         req = requirement or classify_action(action, screen=screen)
         now = time.monotonic()
@@ -231,11 +257,18 @@ class ApprovalManager:
             created_at=now,
             expires_at=now + (self._ttl_s if ttl_s is None else ttl_s),
             status="pending",
+            recipient=recipient or action.get("recipient") or action.get("guard"),
+            countdown_ms=max(0, int(countdown_ms)),
+            requires_affirmative=True,
         )
         with self._lock:
             self._records[aid] = record
             self._screens[aid] = screen
         return record
+
+    def pending_records(self) -> list[ApprovalRecord]:
+        with self._lock:
+            return [r for r in self._records.values() if r.status == "pending"]
 
     def decide(
         self,

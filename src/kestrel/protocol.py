@@ -14,8 +14,10 @@ import threading
 import time
 from typing import Any, Callable, Iterable, TextIO
 
+from .agent_loop import ActionStreamParser, SpeechSpeculator, VoiceCorrectionController
 from .approval import ApprovalError, ApprovalManager, classify_action, strip_untrusted_authorization
 from .config import BUILD, PROTOCOL_VERSION, VERSION
+from .handoff import HandoffCoordinator, HandoffError
 from .interrupt import InterruptController
 from .stream import PreviewConfig, PreviewStream
 
@@ -28,8 +30,15 @@ CLIENT_COMMANDS = frozenset(
         "action.execute",
         "approval.decide",
         "task.stop",
+        "task.pause",
+        "task.resume",
         "preview.configure",
         "device.doctor",
+        "voice.transcript",
+        "stream.delta",
+        "stream.finish",
+        "handoff.request",
+        "handoff.complete",
     }
 )
 
@@ -46,6 +55,11 @@ SERVER_EVENTS = frozenset(
         "approval.requested",
         "approval.resolved",
         "task.stopped",
+        "task.paused",
+        "task.resumed",
+        "voice.update",
+        "stream.parsed",
+        "handoff.state",
         "action.receipt",
         "doctor.report",
         "error",
@@ -122,6 +136,20 @@ class EngineServer:
             config=PreviewConfig(enabled=False),
             on_event=lambda payload: self.emit("preview.frame", **payload),
         )
+        self._pause_event = threading.Event()
+        self._pause_event.set()  # set == running, cleared == paused
+        self.handoff = HandoffCoordinator(
+            interrupts=self.interrupts,
+            approvals=self.approvals,
+            initial_owner="idle",
+        )
+        self.voice = VoiceCorrectionController(
+            interrupts=self.interrupts,
+            approvals=self.approvals,
+            speculator=SpeechSpeculator(),
+        )
+        self._stream_parser: ActionStreamParser | None = None
+        self._last_snapshot = None
 
     def emit(self, event_type: str, **fields: Any) -> dict:
         event = make_event(event_type, **fields)
@@ -179,6 +207,10 @@ class EngineServer:
                     "preview_transports": ["ndjson", "socket"],
                     "approvals": "engine_enforced",
                     "instant_stop": True,
+                    "pause_resume": True,
+                    "streaming_actions": True,
+                    "voice_corrections": True,
+                    "handoff": True,
                 },
             )
             return True
@@ -191,6 +223,10 @@ class EngineServer:
             reason = str(cmd.get("reason") or "interrupted")
             turn_id = cmd.get("turn_id")
             with self._admission:
+                self._pause_event.set()
+                if self._stream_parser is not None:
+                    self._stream_parser.cancel()
+                    self._stream_parser = None
                 for pending in self._pending:
                     if turn_id is None or pending.cmd.get("turn_id") == turn_id:
                         pending.cancelled = True
@@ -206,6 +242,98 @@ class EngineServer:
                 cancelled_turns=list(receipt.cancelled_turns),
                 discarded_queued=discarded,
             )
+            return True
+
+        if cmd_type == "task.pause":
+            self._pause_event.clear()
+            self.emit("task.paused", request_id=req_id, session_id=self._session_id, reason=str(cmd.get("reason") or "user_pause"))
+            return True
+
+        if cmd_type == "task.resume":
+            self._pause_event.set()
+            self.emit("task.resumed", request_id=req_id, session_id=self._session_id)
+            return True
+
+        if cmd_type == "voice.transcript":
+            text = str(cmd.get("text") or "")
+            is_final = bool(cmd.get("is_final", False))
+            update = self.voice.handle_transcript(text, is_final=is_final)
+            if update.get("handled_locally") and update.get("command") == "stop":
+                self._pause_event.set()
+                if self._stream_parser is not None:
+                    self._stream_parser.cancel()
+                    self._stream_parser = None
+                with self._admission:
+                    self._drain_queued_actions("voice_stop", None)
+            self.emit("voice.update", request_id=req_id, session_id=self._session_id, **update)
+            return True
+
+        if cmd_type == "stream.delta":
+            delta = str(cmd.get("delta") or "")
+            turn_id = cmd.get("turn_id")
+            if self._stream_parser is None:
+                self._stream_parser = ActionStreamParser(
+                    interrupts=self.interrupts,
+                    expected_observation_id=cmd.get("observation_id"),
+                )
+            parsed = self._stream_parser.feed(delta, current_snapshot=self._last_snapshot)
+            for item in parsed:
+                self.emit(
+                    "stream.parsed",
+                    request_id=req_id,
+                    session_id=self._session_id,
+                    turn_id=turn_id,
+                    status=item.status,
+                    reason=item.reason,
+                    action=item.action,
+                    generation=item.generation,
+                )
+                if item.status == "accepted" and item.action is not None:
+                    exec_cmd = {
+                        "type": "action.execute",
+                        "request_id": req_id,
+                        "turn_id": turn_id,
+                        "action": item.action,
+                    }
+                    with self._admission:
+                        q_item = QueuedCommand(cmd=exec_cmd, enqueued_generation=self.interrupts.generation)
+                        self._pending.append(q_item)
+                        self._queue.put(q_item)
+            return True
+
+        if cmd_type == "stream.finish":
+            turn_id = cmd.get("turn_id")
+            if self._stream_parser is not None:
+                parsed = self._stream_parser.finish(current_snapshot=self._last_snapshot)
+                self._stream_parser = None
+                for item in parsed:
+                    self.emit(
+                        "stream.parsed",
+                        request_id=req_id,
+                        session_id=self._session_id,
+                        turn_id=turn_id,
+                        status=item.status,
+                        reason=item.reason,
+                        action=item.action,
+                        generation=item.generation,
+                    )
+            return True
+
+        if cmd_type in ("handoff.request", "handoff.complete"):
+            target_owner = str(cmd.get("target_owner") or "idle")
+            try:
+                if target_owner == "manual":
+                    st = self.handoff.mark_manual_takeover(str(cmd.get("reason") or "manual_takeover"))
+                else:
+                    st = self.handoff.transfer(
+                        target_owner,  # type: ignore[arg-type]
+                        fresh_observation_id=cmd.get("fresh_observation_id"),
+                        input_reconciled=bool(cmd.get("input_reconciled", True)),
+                        explicit_handback=bool(cmd.get("explicit_handback", False)),
+                    )
+                self.emit("handoff.state", request_id=req_id, session_id=self._session_id, **st.to_dict())
+            except HandoffError as exc:
+                self.emit("error", request_id=req_id, code=exc.code, message=str(exc), recoverable=True)
             return True
 
         if cmd_type == "approval.decide":
@@ -309,6 +437,8 @@ class EngineServer:
             return
 
         if cmd_type == "action.execute":
+            while not self._pause_event.is_set() and not item.cancelled and item.enqueued_generation >= self.interrupts.generation:
+                self._pause_event.wait(timeout=0.05)
             turn_id = str(cmd.get("turn_id") or ("turn_" + secrets.token_hex(4)))
             if item.cancelled or item.enqueued_generation < self.interrupts.generation:
                 self.emit(
