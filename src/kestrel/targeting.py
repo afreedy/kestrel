@@ -769,3 +769,205 @@ def resolve_target(target, screen, previous=None):
         ov = overlapping_lines(screen, (px, py))
         return Match((px, py), point_box(px, py, geometry=geom), "anchor_offset", text=ov[0].text if ov else None)
     return Miss("missing_target")
+
+
+@dataclass(frozen=True)
+class SemanticQuery:
+    """Extended semantic selector (Item 13) compatible with ScreenSnapshot."""
+
+    ref: str | None = None
+    role: str | None = None
+    exact_label: str | None = None
+    label: str | None = None
+    identifier: str | None = None
+    state: dict[str, bool] | None = None
+    within: str | None = None
+    region: tuple[int, int, int, int] | None = None
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class SemanticMatch:
+    control: object
+    point: tuple[int, int]
+    box: tuple[float, float, float, float]
+    method: str
+    promoted_from: str | None = None
+    re_resolved: bool = False
+    evidence: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SemanticMiss:
+    reason: str
+    alternatives: tuple[dict, ...] = ()
+
+
+def _promote_actionable_ancestor(control, by_ref):
+    """If a non-actionable child label matched, promote to its nearest actionable ancestor."""
+    if getattr(control, "actionable", False):
+        return control, None
+    cur_ref = getattr(control, "parent_ref", None)
+    visited = {getattr(control, "ref", None)}
+    while cur_ref and cur_ref not in visited:
+        visited.add(cur_ref)
+        parent = by_ref.get(cur_ref)
+        if parent is None:
+            break
+        if getattr(parent, "actionable", False) and getattr(parent, "visible_bounds", None) is not None:
+            return parent, getattr(control, "ref", None)
+        cur_ref = getattr(parent, "parent_ref", None)
+    return control, None
+
+
+def resolve_semantic_target(query: SemanticQuery, snapshot, *, registry=None, geometry: ScreenGeometry | None = None):
+    """Resolve role, exact_label, identifier, state, containment, or short ref on a ScreenSnapshot."""
+    from .snapshot import StaleReferenceError
+
+    geom = geometry or getattr(snapshot, "geometry", DEFAULT_GEOMETRY)
+    by_ref = snapshot.by_ref()
+
+    if query.ref:
+        try:
+            if registry is not None:
+                ctrl, re_resolved = registry.resolve_ref(query.ref, snapshot)
+            else:
+                ctrl = snapshot.get(query.ref)
+                if ctrl is None:
+                    raise StaleReferenceError("stale_reference", f"Reference {query.ref} not found on current snapshot")
+                re_resolved = False
+        except StaleReferenceError as exc:
+            return SemanticMiss(exc.code, tuple(exc.alternatives))
+        target_ctrl, promoted = _promote_actionable_ancestor(ctrl, by_ref)
+        if target_ctrl.enabled is False:
+            return SemanticMiss("target_disabled", (target_ctrl.to_compact_dict(),))
+        if target_ctrl.disagreement:
+            return SemanticMiss("source_disagreement", (target_ctrl.to_compact_dict(),))
+        pt = target_ctrl.center
+        box = target_ctrl.visible_bounds or target_ctrl.bounds
+        if pt is None or box is None:
+            return SemanticMiss("target_offscreen", (target_ctrl.to_compact_dict(),))
+        evidence = [f"source={target_ctrl.source}", f"ref={target_ctrl.ref}"]
+        if promoted:
+            evidence.append(f"promoted_from={promoted}")
+        if re_resolved:
+            evidence.append("re_resolved=true")
+        return SemanticMatch(
+            control=target_ctrl,
+            point=clamp_point(pt[0], pt[1], geom),
+            box=box,
+            method="semantic_ref",
+            promoted_from=promoted,
+            re_resolved=re_resolved,
+            evidence=tuple(evidence),
+        )
+
+    scored: list[tuple[int, object, str | None, list[str]]] = []
+    within_fold = query.within.strip().casefold() if query.within else None
+    exact_fold = query.exact_label.strip().casefold() if query.exact_label else None
+    label_fold = query.label.strip().casefold() if query.label else None
+    role_fold = query.role.strip().casefold() if query.role else None
+    ident_fold = query.identifier.strip().casefold() if query.identifier else None
+
+    for ctrl in snapshot.controls:
+        if ctrl.role == "application":
+            continue
+        if ctrl.visible is False or ctrl.visible_bounds is None:
+            continue
+        if query.region is not None:
+            rx0, ry0, rx1, ry1 = query.region
+            cx, cy = ctrl.center or (-1, -1)
+            if not (rx0 <= cx <= rx1 and ry0 <= cy <= ry1):
+                continue
+        if within_fold:
+            ctx = " ".join(
+                s for s in (ctrl.sheet_context, ctrl.row_context, ctrl.section_context) if s
+            ).casefold()
+            if within_fold not in ctx:
+                continue
+        if query.state:
+            state_ok = True
+            for k, want in query.state.items():
+                actual = getattr(ctrl, k, None)
+                if actual is not want:
+                    state_ok = False
+                    break
+            if not state_ok:
+                continue
+
+        ev: list[str] = [f"source={ctrl.source}"]
+        score = 0
+        if ident_fold is not None:
+            if not ctrl.identifier or ctrl.identifier.strip().casefold() != ident_fold:
+                continue
+            score += 10
+            ev.append(f"identifier={ctrl.identifier}")
+        if role_fold is not None:
+            if ctrl.role.casefold() != role_fold:
+                continue
+            score += 5
+            ev.append(f"role={ctrl.role}")
+        if exact_fold is not None:
+            c_lbl = (ctrl.label or "").strip().casefold()
+            if c_lbl != exact_fold:
+                continue
+            score += 8
+            ev.append(f"exact_label={ctrl.label}")
+        elif label_fold is not None:
+            c_lbl = (ctrl.label or "").strip().casefold()
+            if c_lbl == label_fold:
+                score += 7
+                ev.append("label=exact")
+            elif label_fold in c_lbl:
+                score += 4
+                ev.append("label=substring")
+            else:
+                continue
+
+        if score == 0:
+            continue
+        promoted_ctrl, promoted_from = _promote_actionable_ancestor(ctrl, by_ref)
+        if promoted_ctrl.actionable:
+            score += 2
+        if promoted_from:
+            ev.append(f"promoted_from={promoted_from}")
+        scored.append((score, promoted_ctrl, promoted_from, ev))
+
+    if not scored:
+        return SemanticMiss("target_not_found")
+
+    # Deduplicate by promoted control ref, keeping highest score
+    best_by_ref: dict[str, tuple[int, object, str | None, list[str]]] = {}
+    for item in scored:
+        ref = item[1].ref
+        if ref not in best_by_ref or item[0] > best_by_ref[ref][0]:
+            best_by_ref[ref] = item
+    ranked = sorted(best_by_ref.values(), key=lambda x: (-x[0], x[1].visible_bounds[1], x[1].visible_bounds[0]))
+
+    if query.index is not None:
+        if not 0 <= query.index < len(ranked):
+            return SemanticMiss("index_out_of_range", tuple(r[1].to_compact_dict() for r in ranked[:8]))
+        chosen = ranked[query.index]
+    elif len(ranked) == 1 or ranked[0][0] > ranked[1][0]:
+        chosen = ranked[0]
+    else:
+        return SemanticMiss(
+            "ambiguous_target",
+            tuple({**r[1].to_compact_dict(), "score": r[0]} for r in ranked[:8]),
+        )
+
+    _, ctrl, promoted_from, ev = chosen
+    if ctrl.disagreement:
+        return SemanticMiss("source_disagreement", (ctrl.to_compact_dict(),))
+    pt = ctrl.center
+    box = ctrl.visible_bounds or ctrl.bounds
+    if pt is None or box is None:
+        return SemanticMiss("target_offscreen", (ctrl.to_compact_dict(),))
+    return SemanticMatch(
+        control=ctrl,
+        point=clamp_point(pt[0], pt[1], geom),
+        box=box,
+        method="semantic_query",
+        promoted_from=promoted_from,
+        evidence=tuple(ev),
+    )
