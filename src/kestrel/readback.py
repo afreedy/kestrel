@@ -179,7 +179,11 @@ def stable_header(previous, current, a):
     geom = resolve_geometry(current)
     if box[3] > geom.height // 4 or previous.image.size != current.image.size:
         return False
-    for screen in (() if assistant_scope(a) else (previous, current)):
+    if assistant_scope(a):
+        # Assistant headers animate and carry no recipient. The verified
+        # foreground bundle and exact draft anchor the send instead.
+        return True
+    for screen in (previous, current):
         line = header_anchor(screen, a)
         if not line or line.confidence is None or line.confidence < 0.7:
             return False
