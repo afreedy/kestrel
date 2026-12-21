@@ -98,6 +98,7 @@ class Refocus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(res["error"], "expectation_missed")
         self.assertNotIn("refocused", res)
+        self.assertEqual(res["readback"]["status"], "partial")
 
     async def test_text_elsewhere_never_retypes(self):
         moved = page(("afraahz", (180, 66, 260, 92)), ("Message", FIELD), (self.text, (40, 300, 300, 326)))
