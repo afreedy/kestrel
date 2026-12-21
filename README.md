@@ -152,7 +152,7 @@ Kestrel queries live display metadata (`DeviceInfoService`) and refuses input on
 
 By default, Kestrel asks on your Mac. Choose client forms during setup only if you trust your MCP client and its automation to answer on your behalf. Kestrel checks the capabilities of the current connection. A client without form support gets the Mac dialog instead.
 
-For a dedicated, trusted client, `kestrel mcp --approvals none` removes all Kestrel prompts, including clipboard access, sends, purchases and deletions. This persists whenever the client starts the server with that flag. Client permissions and iPhone authentication still apply. [Switch modes and diagnose prompts](docs/CLIENTS.md#approval-modes).
+For a dedicated, trusted client, `kestrel mcp --full-access` removes all Kestrel prompts, including clipboard access, sends, purchases and deletions. This persists whenever the client starts the server with that flag. Client permissions and iPhone authentication still apply. [Switch modes and diagnose prompts](docs/CLIENTS.md#approval-modes).
 
 | Request | Default Mac mode |
 | --- | --- |

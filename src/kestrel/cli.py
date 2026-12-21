@@ -112,7 +112,7 @@ def _cmd_runner(args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(_args: argparse.Namespace) -> int:
-    mcp_main(approvals=_args.approvals)
+    mcp_main(approvals=_args.approvals or "mac")
     return 0
 
 
@@ -160,6 +160,14 @@ def _cmd_stream(args: argparse.Namespace) -> int:
     return 0
 
 
+def _approval_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--approvals", choices=APPROVAL_MODES,
+                       help="mac (default), client forms or none (full access).")
+    group.add_argument("--full-access", dest="approvals", action="store_const", const="none",
+                       help="Disable all Kestrel prompts, including clipboard, sends, purchases and deletions.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kestrel", description="Kestrel standalone iPhone control engine.")
     parser.add_argument("--version", action="store_true", help="Show Kestrel version and build ID.")
@@ -169,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     wizard = sub.add_parser("setup", help="Pair, check capture and connect an MCP client.")
     wizard.add_argument("--agent", action="store_true", help="Register --client noninteractively and return JSON. Continue pairing through MCP.")
     wizard.add_argument("--client", choices=CLIENTS)
-    wizard.add_argument("--approvals", choices=APPROVAL_MODES)
+    _approval_options(wizard)
     wizard.add_argument("--dry-run", action="store_true", help="Preview client registration without accessing your phone.")
     wizard.set_defaults(func=setup)
 
@@ -191,8 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eng.set_defaults(func=_cmd_engine)
 
     p_mcp = sub.add_parser("mcp", help="Run the optional standalone MCP stdio server.")
-    p_mcp.add_argument("--approvals", choices=APPROVAL_MODES, default="mac",
-                       help="mac: Mac dialogs (default), client: trusted forms, none: no Kestrel prompts, including sends and clipboard access.")
+    _approval_options(p_mcp)
     p_mcp.set_defaults(func=_cmd_mcp)
 
     p_stream = sub.add_parser("stream", help="Expose the live capture preview stream over a UNIX socket or NDJSON.")
