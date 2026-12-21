@@ -120,11 +120,11 @@ def _header_chevron(screen, line):
     left, top, right, bottom = map(round, line.box)
     if screen.frame is None or right - left < 24 or not 11 <= bottom - top <= 19:
         return False
-    patch = screen.image.crop((left, top - 1, right + 2, bottom + 1)).convert("L")
+    patch = screen.image.crop((left, top - 4, right + 2, bottom + 4)).convert("L")
     width, height = patch.size
     # Allow OCR to include a few points of padding after the icon.
     for tip in range(width - 2, width - 7, -1):
-        for mid in range(height // 2 - 1, height // 2 + 2):
+        for mid in range(height // 2 - 3, height // 2 + 4):
             if mid < 5 or mid + 5 >= height:
                 continue
             bg = patch.getpixel((tip - 8, mid))
