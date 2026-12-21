@@ -67,8 +67,9 @@ def field_matches(s, a, point):
         inside = [l for l in s.lines if overlaps(l.box, a["field_box"])]
         return search_field(a) and len(inside) == 1 and glyph_value(inside[0], text)
     x, y = point
+    # Composers grow upward as a draft wraps, so allow earlier lines above the tap.
     rows = sorted(
-        (l for l in s.lines if l.box[0] - 64 <= x <= l.box[2] + 64 and abs(l.center[1] - y) <= 48),
+        (l for l in s.lines if l.box[0] - 64 <= x <= l.box[2] + 64 and -160 <= l.center[1] - y <= 48),
         key=lambda l: l.center[1],
     )
     if not rows:
@@ -78,7 +79,7 @@ def field_matches(s, a, point):
     for i, row in enumerate(rows):
         for j in range(i + 1, len(rows) + 1):
             group = rows[i:j]
-            if nearest in group and complete(group, text):
+            if min(abs(l.center[1] - y) for l in group) <= 48 and complete(group, text):
                 hits.append(group)
     if not hits and search_field(a) and abs(nearest.center[1] - y) <= 16:
         return glyph_value(nearest, text)

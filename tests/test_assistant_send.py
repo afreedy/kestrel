@@ -2,6 +2,8 @@ import unittest
 
 from kestrel import readback
 from kestrel.config import ASSISTANT_GUARD, needs_review
+from kestrel.readback import field_matches
+from kestrel.screen import Line, Screen
 from kestrel.validator import simplify, validate
 
 BASE = {"op": "prepare_message", "frame": "f1", "text": "Hi there",
@@ -52,6 +54,16 @@ class AssistantSendTests(unittest.TestCase):
         validate({"op": "batch", "steps": [{"op": "type", "label": "Send a message", "text": "hi"}]})
         with self.assertRaises(ValueError):
             validate({"op": "batch", "steps": [{"op": "tap", "label": "Send"}]})
+
+    def test_wrapped_draft_grows_upward(self):
+        rows = (("Quick Kestrel send test from Pico, no reply", (28, 778, 352, 799)),
+                ("needed. Just checking that the composer clears.", (28, 802, 400, 824)),
+                ("+ 6.3 Astra Light", (24, 840, 172, 862)))
+        s = Screen(None, tuple(Line(t, b, 1) for t, b in rows))
+        a = {"label": "Send a message", "text": "Quick Kestrel send test from Pico, no reply needed. "
+                                                 "Just checking that the composer clears."}
+        self.assertTrue(field_matches(s, a, (133, 851)))
+        self.assertFalse(field_matches(s, dict(a, text="needed. Just checking"), (133, 851)))
 
     def test_box_hint_keeps_full_width(self):
         with self.assertRaises(ValueError) as caught:
