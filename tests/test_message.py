@@ -1,4 +1,5 @@
 """Regression checks for messaging, approval handoff and MCP self-help."""
+import io
 import json
 import unittest
 from unittest.mock import Mock
@@ -7,6 +8,7 @@ from PIL import Image, ImageDraw
 
 from kestrel import mcp_server, readback, validator
 from kestrel.screen import Screen, Line
+from kestrel.video import Frame
 from kestrel.session import failure_detail
 from tests.test_29 import layout
 
@@ -73,3 +75,47 @@ class MessageTests(unittest.TestCase):
             self.assertEqual(readback.header_anchor(s, self.args), line)
             self.assertIsNone(readback.header_anchor(s, dict(self.args, guard=line.text)))
             self.assertIsNone(readback.header_anchor(s, dict(self.args, guard="Sa")))
+
+    def composer(self, name="Sam ›", color=130, value="Hello"):
+        image = Image.new("RGB", (440, 956), "#111133")
+        draw = ImageDraw.Draw(image)
+        draw.text((118, 75), "Sam", fill="white")
+        draw.line([(143, 78), (148, 83), (143, 88)], fill=(color,) * 3)
+        draw.rounded_rectangle((377, 875, 426, 909), 17, fill="#0066ef")
+        draw.polygon([(393, 886), (411, 884), (403, 900), (400, 893)], fill="white")
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=95)
+        screen = Screen(Frame(1, buf.getvalue()), (Line(name, (118, 76, 150, 90), 1),
+                               Line(value, (56, 884, 124, 900), 1)))
+        args = dict(self.args, field_box=[48, 872, 360, 912], x=402, y=892)
+        return screen, args
+
+    def test_decorated_recipient(self):
+        first, args = self.composer()
+        second, _ = self.composer("Sam >")
+        self.assertIsInstance(readback.protected_target(first, second, args), readback.Match)
+        for name, color in [("Sam >", 255), ("Sam >", 20), ("Samuel ›", 130), ("Sam > Jr", 130)]:
+            other, _ = self.composer(name, color)
+            self.assertEqual(readback.protected_target(other, other, args).reason, "context_unverified")
+        partial, _ = self.composer(value="lo")
+        self.assertEqual(readback.protected_target(first, partial, args).reason, "field_unverified")
+
+    def test_partial_input_is_not_absent(self):
+        for tail in ("world", "😭"):
+            screen, _ = self.composer(value=tail)
+            result = readback.diagnose(None, screen, {"text": "Hello " + tail}, (80, 892))
+            self.assertEqual(result["status"], "partial")
+
+    def test_unreviewed_send_icon(self):
+        from kestrel.session import GuardMiss, Session
+        from kestrel.targeting import parse_target
+
+        screen, args = self.composer()
+        session = Session(Mock())
+        for strict in (False, True):
+            target = parse_target(dict(op="tap", x=402, y=892, strict=strict))
+            locate, _ = session._make_locator(target, screen)
+            with self.assertRaisesRegex(GuardMiss, "message_verification_required"):
+                locate(screen)
+        locate, _ = session._make_locator(target, screen, scope=args)
+        self.assertEqual(locate(screen), (402, 892))
