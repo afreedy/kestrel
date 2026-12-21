@@ -66,6 +66,16 @@ Restart your client and look for one tool named `kestrel`. Screenshots and recog
 
 USB takes priority. Close your session before changing connections. See [Apple’s Finder instructions](https://support.apple.com/en-au/102471).
 
+## Agent guidance
+
+Kestrel sends operating instructions when a client connects and lists the tool. No extra skill installation is required. For example, an agent can open Clock, select Stopwatch and release the phone in one call.
+
+```json
+{"op":"batch","steps":[{"op":"launch","app":"Clock"},{"op":"tap","label":"Stopwatch","region":"bottom"}],"close":true}
+```
+
+Clients that support skills can also use the [Kestrel skill](skills/kestrel/SKILL.md). For more examples, recovery steps and approval diagnostics, call the tool with `{"op":"help"}`. This call works without opening a phone session.
+
 ## For developers
 
 See the [engine protocol](docs/PROTOCOL.md) for desktop integrations and [alpha checklist](docs/MCP-RELEASE.md) for remaining validation.

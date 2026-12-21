@@ -26,10 +26,18 @@ def main():
         send(id=1, method="initialize", params={"protocolVersion": "2025-11-25",
              "clientInfo": {"name": "offline-check", "version": "1"},
              "capabilities": {"elicitation": {"form": {}}}})
-        assert read()["result"]["serverInfo"]["name"] == "kestrel"
+        init = read()["result"]
+        assert init["serverInfo"]["name"] == "kestrel"
+        assert "op=batch" in init["instructions"]
         send(method="notifications/initialized")
         send(id=2, method="tools/list")
-        assert [tool["name"] for tool in read()["result"]["tools"]] == ["kestrel"]
+        tools = read()["result"]["tools"]
+        assert [tool["name"] for tool in tools] == ["kestrel"]
+        assert "type(label,text)" in tools[0]["description"]
+        send(id=4, method="tools/call", params={"name": "kestrel", "arguments": {"op": "help"}})
+        help_data = json.loads(read()["result"]["content"][0]["text"])
+        assert help_data["guide"] == tools[0]["description"]
+        assert "Show this iPhone when on Wi-Fi" in help_data["tips"]["wifi"]
         send(id=3, method="tools/call", params={"name": "kestrel", "arguments": {
             "op": "type", "label": "City", "text": "Oslo"}})
         request = read()

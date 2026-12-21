@@ -59,6 +59,7 @@ SOURCES = (
     "worker.py",
     "session.py",
     "mcp_server.py",
+    "guidance.py",
     "plans.py",
     "visual_check.py",
     "recipes.py",

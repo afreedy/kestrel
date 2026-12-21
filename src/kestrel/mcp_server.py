@@ -13,6 +13,7 @@ from .approval import ApprovalRequirement, ApprovalError, ApprovalManager, class
 from .consent import ClientApproval, confirm_on_mac, configured_without_prompts
 from .config import BUILD, VERSION, build_id
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
+from .guidance import START, GUIDE, POLICIES, TIPS
 from .interrupt import InterruptController
 from .plans import bind, reusable
 from .routines import expand
@@ -21,27 +22,21 @@ from .worker import Worker
 
 TOOL_NAME = "kestrel"
 
-GUIDE = f"""Kestrel {BUILD}. Real iPhone control over USB or paired Wi-Fi. USB wins when plugged in. After disconnect, observe before more actions.
-Default to op=batch (one or more steps), steps=[{{"op":"launch","app":"Clock"}},{{"op":"tap","label":"Stopwatch"}}]. Start directly without help/observe when the app is known. Chain predictable navigation and typing. Use live labels after the first step. Use when for optional steps, expect for transitions, swipe(direction,until) for scrolling. Stop at ambiguity. Check step receipts and final image. Set final_only=false for intermediate images. Put frame on the batch for the first coordinate. Stop for review before Send, Buy, Pay, or Delete. On the last approved action set close=true and verify the returned image directly. Never repeat uncertain input.
-Use routine with a visible guard for find_text, read_pages, watch_result, or search_field. Use inspect for rows, codes, crop, or bounded accessibility label lookup. sample(count, interval_ms) returns timed screens. swipe accepts count, collect, and duration_ms.
-Use standalone control(action,strict=true,guard,frame,x,y) for gestures, editing, and media. Search Return requires search_ready from a verified Search field type and expect. Clipboard access follows the configured Kestrel policy.
-type prefers paste with one clipboard decision per request, including batches. Short numbers use keys. Set clipboard=false for paced ASCII keys in fields that reject paste. Leave secrets and authentication to the owner. Check input_method and verified before continuing. Never repeat partial input. Observe before read_clipboard. Copied text is shared with the client. inspect(switches=true) reads on/off switches. pick(frame,guard,x,y,value) turns a wheel picker.
-Use type(label="Message", text=...) to focus and type in one step. Only for an already focused field use type(focused=true, frame, guard, x, y, text).
-Messages: inspect the chat and complete draft. Use prepare_message(frame, recipient=exact name, text=exact draft, field_box=draft bounds, x,y=Send center). It checks the header, draft and button without tapping. Exclude mute icons from the name. Never use a status. On success review the image and use next_after_review only with user authorization. No label or authorized. For other fields use verify_field with guard and context_box.
-Boxes are [left,top,right,bottom] in portrait points from top left. A 200 by 40 field starting at (60,700) is [60,700,260,740]. Keep Send at least 17 points outside. On failure read error, detail and recovery. Use the latest frame and never replay a completed step. Consequential actions run separately under the configured policy; model-supplied authorization is ignored.
-op=help includes examples. Pass close=true on the final call to release the phone without an extra close round trip, or call op=close."""
-
-SHORT_GUIDE = (
-    f"Kestrel {BUILD}. Use the `{TOOL_NAME}` tool for real iPhone tasks over USB or paired Wi-Fi. "
-    "Start directly with op=batch for predictable steps. Use type(label,text) for automatic paste with host consent or keyboard input. Leave sensitive fields to the owner. "
-    "Check drafts with prepare_message. Boxes are [left,top,right,bottom]. "
-    "Stop before Send, Buy, Pay, or Delete; consequential actions require explicit host approval."
-)
+SHORT_GUIDE = START + " " + POLICIES["external"]
 
 # Available on demand so examples do not inflate every agent turn.
 EXAMPLES = {
     "navigate": {"op": "batch", "steps": [
         {"op": "launch", "app": "Clock"}, {"op": "tap", "label": "Stopwatch", "region": "bottom"}]},
+    "scroll_and_open": {"op": "batch", "steps": [
+        {"op": "swipe", "direction": "up", "until": "Accessibility", "max_swipes": 3},
+        {"op": "tap", "label": "Accessibility"}]},
+    "wait_for_screen": {"op": "batch", "steps": [
+        {"op": "launch", "app": "Clock"},
+        {"op": "wait_for", "absent": "Loading", "stable_ms": 400, "wait_ms": 3500}]},
+    "check_playback": {"op": "sample", "capture": "still", "count": 3, "interval_ms": 1100,
+                       "label": "Track title", "close": True},
+    "check_wifi": {"op": "observe", "close": True},
     "switch_apps": {"op": "batch", "final_only": False, "steps": [
         {"op": "launch", "app": "Clock"}, {"op": "launch", "app": "Settings"}]},
     "search": {"op": "routine", "routine": "search_field", "guard": "Settings",
@@ -142,10 +137,11 @@ class MCPServer:
             return "client" if self.client_approval.form else "mac"
         return self.policy
 
+    def instructions(self):
+        return START + " " + POLICIES[self.approval_route()]
+
     def guide(self):
-        if self.policy == "none":
-            return GUIDE + " Kestrel prompts are off, including clipboard and consequential actions. Respect user intent and client permissions."
-        return GUIDE + " Kestrel asks for approval before clipboard access or consequential actions."
+        return self.instructions() + "\n" + GUIDE
 
     def tools_list(self) -> list[dict]:
         return [
@@ -249,7 +245,7 @@ class MCPServer:
                 return result_content({"last_device_failure": self.last_failure or None, "build": BUILD})
             if args["op"] == "help":
                 return result_content(
-                    {"build": BUILD, "current": build_id() == BUILD, "guide": self.guide(), "examples": EXAMPLES,
+                    {"build": BUILD, "current": build_id() == BUILD, "guide": self.guide(), "examples": EXAMPLES, "tips": TIPS,
                      "approvals": self.policy, "approval_route": self.approval_route(),
                      "last_form_result": self.client_approval.last_result if self.client_approval else None}
                 )
@@ -389,7 +385,7 @@ class MCPServer:
         owner_step = {
             "Unlock the paired phone or close Notification Center before continuing": "Ask the owner to unlock the phone or close Notification Center, then observe again. Nothing was done.",
             "Wake and unlock the paired phone before continuing": "Ask the owner to wake and unlock the phone, then observe again. Nothing was done.",
-            "wifi_unavailable": "Check the paired iPhone is awake on the same trusted Wi-Fi and visible in Finder, or connect USB. Observe again.",
+            "wifi_unavailable": TIPS["wifi"],
             "screen_capture_unavailable": "The Mac lost the phone screen. Ask the owner to unplug and replug the USB cable, then observe again. Nothing was done.",
         }.get(data.get("error"))
         if owner_step and not data.get("uncertain") and not data.get("executed_steps"):
@@ -487,9 +483,7 @@ class MCPServer:
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "kestrel", "version": VERSION},
-                    "instructions": (SHORT_GUIDE if self.policy != "none" else
-                                     f"Kestrel {BUILD}. Kestrel prompts are off. Respect client permissions and user intent. "
-                                     "Review drafts and targets. Leave authentication to the owner."),
+                    "instructions": self.instructions(),
                 },
             }
         if method in ("notifications/initialized", "notifications/cancelled"):
