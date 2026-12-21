@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -111,6 +112,90 @@ def _cmd_runner(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ios_setup(args: argparse.Namespace) -> int:
+    from .ios_setup import build_and_install_ios_app, diagnose_ios_setup
+
+    if not args.install:
+        report = diagnose_ios_setup()
+        if args.json:
+            _print_json(report)
+        else:
+            state = "ready" if report["ready_to_install"] else "prerequisites missing"
+            print(f"Optional Kestrel iOS app setup: {state} (required for Mac MCP: no)")
+            for item in report["missing"]:
+                print(f"  - {item}")
+            for step in report["next_steps"]:
+                print(f"  -> {step}")
+        return 0 if report["ready_to_install"] else 1
+
+    token = os.environ.get(args.harness_token_env, "") if args.harness_token_env else (args.harness_token or None)
+    result = build_and_install_ios_app(
+        bundle_prefix=args.bundle_prefix,
+        harness_name=args.harness_name,
+        harness_kind=args.harness_kind,
+        harness_url=args.harness_url,
+        harness_token=token or None,
+        harness_model=args.harness_model,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"iOS setup status: {result.get('status', 'done')} (bundle: {result.get('bundle_id', 'unknown')})")
+        if result.get("next"):
+            print(result["next"])
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_harness_bridge(args: argparse.Namespace) -> int:
+    import shlex
+    from .harness_bridge import HarnessBridgeConfig, HarnessBridgeServer
+
+    models = [{"id": m.strip(), "display_name": m.strip()} for m in (args.models or "").split(",") if m.strip()]
+    api_key = os.environ.get(args.upstream_key_env, "") if args.upstream_key_env else ""
+    cfg = HarnessBridgeConfig(
+        name=args.name,
+        bind_host=args.host,
+        port=args.port,
+        token=args.token if args.token is not None else HarnessBridgeConfig().token,
+        upstream_kind=args.upstream_kind,
+        upstream_url=args.upstream_url or "",
+        upstream_api_key=api_key,
+        planner_command=shlex.split(args.planner_cmd) if args.planner_cmd else [],
+        models=models,
+        default_model=args.default_model or (models[0]["id"] if models else ""),
+        advertise_bonjour=not args.no_bonjour,
+    )
+    server = HarnessBridgeServer(cfg)
+    server.start_background()
+    uri = server.pairing_uri()
+    info = {
+        "status": "listening",
+        "port": server.port,
+        "harness_name": cfg.name,
+        "upstream_kind": cfg.upstream_kind,
+        "pairing_uri": uri,
+        "bonjour": cfg.advertise_bonjour,
+    }
+    if args.json:
+        _print_json(info)
+    else:
+        print(f"Kestrel Harness Bridge listening on port {server.port} ({cfg.name})")
+        print(f"Pairing URI: {uri}")
+        print("Press Ctrl+C to stop.")
+    if args.once:
+        server.stop()
+        return 0
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     mcp_main(approvals=_args.approvals or "mac")
     return 0
@@ -214,6 +299,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--port", type=int, default=8200, help="Runner port.")
     p_run.add_argument("--json", action="store_true", help="Output JSON.")
     p_run.set_defaults(func=_cmd_runner)
+
+    p_ios = sub.add_parser("ios-setup", help="Check, build, sign, install, and auto-link the optional Kestrel iOS app.")
+    p_ios.add_argument("--install", action="store_true", help="Build, sign, install, and optionally auto-link onto the connected iPhone.")
+    p_ios.add_argument("--dry-run", action="store_true", help="Check prerequisites and print planned bundle ID without building.")
+    p_ios.add_argument("--bundle-prefix", help="Optional custom bundle ID prefix (auto-derived per signing team by default).")
+    p_ios.add_argument("--harness-name", help="Display name for the linked harness.")
+    p_ios.add_argument("--harness-kind", choices=("kestrel_bridge", "openai_compatible", "anthropic_compatible"), default="kestrel_bridge")
+    p_ios.add_argument("--harness-url", help="Harness base URL to auto-link via kestrel://link on launch.")
+    p_ios.add_argument("--harness-token", help="Optional harness auth token or API key to pass via pairing link.")
+    p_ios.add_argument("--harness-token-env", help="Read harness auth token from this environment variable.")
+    p_ios.add_argument("--harness-model", help="Optional initial model ID to select on the iPhone app.")
+    p_ios.add_argument("--json", action="store_true", help="Output JSON.")
+    p_ios.set_defaults(func=_cmd_ios_setup)
+
+    p_bridge = sub.add_parser("harness-bridge", help="Expose any agent harness or model API to the Kestrel iOS app.")
+    p_bridge.add_argument("--name", default="Kestrel Harness Bridge", help="Harness display name shown in the iOS app.")
+    p_bridge.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0 for local Wi-Fi).")
+    p_bridge.add_argument("--port", type=int, default=8787, help="Bind port (default 8787).")
+    p_bridge.add_argument("--token", default=None, help="Bearer token (auto-generated if omitted; empty disables auth).")
+    p_bridge.add_argument("--upstream-kind", choices=("openai_compatible", "anthropic_compatible", "command"), default="openai_compatible")
+    p_bridge.add_argument("--upstream-url", help="Upstream base URL for openai_compatible or anthropic_compatible harnesses.")
+    p_bridge.add_argument("--upstream-key-env", help="Environment variable holding upstream API key.")
+    p_bridge.add_argument("--planner-cmd", help="Shell command for upstream-kind=command (reads plan JSON on stdin, outputs step JSON on stdout).")
+    p_bridge.add_argument("--models", help="Comma-separated model IDs to advertise (auto-discovered from /v1/models when omitted).")
+    p_bridge.add_argument("--default-model", help="Default model ID.")
+    p_bridge.add_argument("--no-bonjour", action="store_true", help="Disable local Wi-Fi Bonjour advertisement.")
+    p_bridge.add_argument("--once", action="store_true", help="Start, print pairing info, and exit immediately (useful for checks).")
+    p_bridge.add_argument("--json", action="store_true", help="Output JSON.")
+    p_bridge.set_defaults(func=_cmd_harness_bridge)
 
     p_ver = sub.add_parser("version", help="Print version, protocol version, and build fingerprint.")
     p_ver.add_argument("--json", action="store_true", help="Output JSON.")

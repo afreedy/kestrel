@@ -11,6 +11,8 @@ Use the connected server's `kestrel` tool. Some clients prefix the server name. 
 
 For requested installation, follow the [agent installation guide](https://github.com/afreedy/kestrel/blob/main/INSTALL.md). If the tool is already available, call `{"op":"setup"}` for onboarding or a missing pairing. Present the returned owner step and wait. Only request `enable_wifi:true` when the user wants persistent wireless connections. Verify a permitted image and its transport before claiming success. Skip setup for ordinary tasks.
 
+Ordinary Mac MCP use needs no iPhone app. If the user asks to install the optional iOS companion app or link it to a harness, run `kestrel ios-setup --json`, start `kestrel harness-bridge --json` if needed, and run `kestrel ios-setup --install --harness-url <url> --json` (see [docs/IOS-APP.md](https://github.com/afreedy/kestrel/blob/main/docs/IOS-APP.md)).
+
 ## Start with the task
 
 Leave `capture` unset for the default Mirror video on USB and Wi-Fi. If diagnosing capture speed, check `startup.engine` on the first result. The accepted capture values are `video` and `still`.

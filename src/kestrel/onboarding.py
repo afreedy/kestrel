@@ -109,6 +109,12 @@ async def onboard(confirm, cancelled, enable_wifi=False):
     if route == "usb":
         response["optional_wifi"] = {"if_requested": {"op": "setup", "enable_wifi": True},
                                      "fallback": FINDER_WIFI}
+    response["optional_ios_app"] = {
+        "required": False,
+        "check_command": "kestrel ios-setup --json",
+        "install_command": "kestrel ios-setup --install --harness-url <url> --json",
+        "bridge_command": "kestrel harness-bridge --json",
+    }
     return response
 
 
