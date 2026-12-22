@@ -242,6 +242,21 @@ class Video:
             self._frame = None
             self._changed.notify_all()
 
+    def latest_frame(self, timeout=None):
+        """Return the newest decoded frame immediately without running OCR."""
+        timeout = self.wait_s if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            while True:
+                if self._error:
+                    raise RuntimeError(self.unavailable) from self._error
+                if self._frame is not None:
+                    return self._frame
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("No video frame available")
+                self._changed.wait(left)
+
     def after(self, since_ns, timeout=None):
         """Return only the latest frame received after the caller's barrier."""
         timeout = self.wait_s if timeout is None else timeout

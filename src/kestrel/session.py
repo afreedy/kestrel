@@ -631,8 +631,26 @@ class Session:
         )
         initial_mode = "still" if getattr(getattr(self.device, "video", None), "still", False) is True else "video"
         self.capture_manager = CaptureModeManager(initial_mode)
+        self._live_ax_start_task: asyncio.Task | None = None
+
+    def start_live_ax(self, *, transport: str = "unknown") -> None:
+        """Start persistent AX notification streaming concurrently without adding cold-start latency."""
+        if os.getenv("KESTREL_LIVE_AX", "1") == "0":
+            return
+        rsd = getattr(getattr(self.device, "info", None), "rsd", None)
+        if rsd is None or self.live_ax.subscription_active:
+            return
+        if self._live_ax_start_task is not None and not self._live_ax_start_task.done():
+            return
+        self._live_ax_start_task = asyncio.create_task(
+            self.live_ax.start(rsd, self.world, transport=transport, geometry=self.geometry)
+        )
 
     async def aclose(self):
+        task, self._live_ax_start_task = self._live_ax_start_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await self.live_ax.stop()
         self.refs.invalidate()
         self.reval_cache.invalidate("session_closed")
@@ -715,8 +733,13 @@ class Session:
         ax_covers_screen = ax_tree is not None and len(ax_tree.nodes) > 3 and not ax_tree.truncated
         frame_id = self.token or secrets.token_hex(8)
         screen = None
-        if not need_ocr and ax_covers_screen and hasattr(b.video, "frame") and callable(b.video.frame):
-            raw_frame = await asyncio.to_thread(b.video.frame)
+        raw_frame_getter = (
+            b.video.latest_frame
+            if hasattr(b.video, "latest_frame") and callable(b.video.latest_frame)
+            else (b.video.frame if hasattr(b.video, "frame") and callable(b.video.frame) else None)
+        )
+        if not need_ocr and ax_covers_screen and raw_frame_getter is not None:
+            raw_frame = await asyncio.to_thread(raw_frame_getter)
             self.world.ingest_frame(
                 raw_frame,
                 frame_id=frame_id,
@@ -1360,13 +1383,15 @@ class Session:
             rsd = getattr(getattr(b, "info", None), "rsd", None)
             t_obs = time.monotonic()
             if ax_hint == "only" and rsd is not None:
-                ax_tree, ax_fallback = await self.ax_reader.read_snapshot(
-                    rsd, transport="unknown", geometry=geom, mode="snapshot"
+                ax_tree, ax_fallback = await self.live_ax.get_fresh_tree(
+                    rsd, self.world, transport="unknown", geometry=geom, mode="snapshot"
                 )
                 screen = None if ax_tree is not None else await asyncio.to_thread(b.video.screen)
             elif rsd is not None and ax_hint != "off":
                 mode = "dump" if ax_hint == "dump" else "snapshot"
-                ax_task = self.ax_reader.read_snapshot(rsd, transport="unknown", geometry=geom, mode=mode)
+                ax_task = self.live_ax.get_fresh_tree(
+                    rsd, self.world, transport="unknown", geometry=geom, mode=mode
+                )
                 vis_task = asyncio.to_thread(b.video.screen)
                 (ax_tree, ax_fallback), screen = await asyncio.gather(ax_task, vis_task)
             else:
@@ -1383,6 +1408,13 @@ class Session:
                 expected_bundle=self.last_launch,
             )
             self.refs.record(struct_snap)
+            self.world.set_expected_bundle(self.last_launch)
+            self.world.ingest_snapshot(
+                struct_snap,
+                ax_tree=ax_tree,
+                screen=screen,
+                capture_mode=self.capture_manager.current_mode,
+            )
             self.reval_cache.sync_context(
                 app_bundle=struct_snap.app.get("bundle_id"),
                 modal_state=struct_snap.modal_state,
@@ -2470,6 +2502,7 @@ async def serve(spare):
     serial = paired_device()
     async with open_phone(serial, still) as (route, b):
         session = Session(b, serial, require_engine_approval=True)
+        session.start_live_ax(transport=route)
         startup = dict(STARTUP)
         startup["import_ms"] = round(1000 * (waited - PROCESS_T0))
         startup["spare_idle_ms"] = round(1000 * (main_t0 - waited)) if spare else None

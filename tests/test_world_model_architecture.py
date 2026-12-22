@@ -47,6 +47,7 @@ from kestrel.snapshot import ControlNode, ScreenSnapshot, build_snapshot
 from kestrel.targeting import SemanticQuery
 from kestrel.validator import validate
 from kestrel.verifier import TypedCondition, VerifyRouter
+from kestrel.video import PixelFrame, Video
 from kestrel.world_model import WorldModel
 
 
@@ -928,6 +929,54 @@ class TestP1GoalExecutorAndP2P3Features(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(reply["isError"])
             worker.request.assert_called_once()
+
+    async def test_real_video_latest_frame_skips_ocr_and_start_live_ax_is_nonblocking(self):
+        video = Video(geometry=DEFAULT_GEOMETRY)
+        frame = PixelFrame(time.monotonic_ns(), Image.new("RGB", DEFAULT_GEOMETRY.size, (240, 240, 240)), DEFAULT_GEOMETRY)
+        video.publish(frame)
+        video.screen = Mock(side_effect=AssertionError("OCR screen() should not be called when AX covers screen"))
+
+        dev = _FakeAlarmDevice()
+        dev.video = video
+        dev.info = Mock(rsd=Mock())
+        sess = Session(dev)
+        with tempfile.TemporaryDirectory() as tmp:
+            sess.route_memory = RouteMemory(Path(tmp) / "recipes.sqlite3")
+            ax_tree = AXTreeSnapshot(
+                mode="explicit_snapshot",
+                generation=1,
+                input_generation=0,
+                requested_ns=1,
+                arrived_ns=time.monotonic_ns(),
+                latency_ms=10.0,
+                apps=(AXAppInfo(pid=1, bundle_id="com.apple.mobiletimer"),),
+                root_keys=("1:n0",),
+                nodes=(
+                    _ax_node("n1", role="header", label="Alarm", visible=True, frame=(16, 70, 120, 36)),
+                    _ax_node("n2", role="switch", label="6:00 AM", value="1", visible=True, frame=(340, 200, 52, 32)),
+                    _ax_node("n3", role="switch", label="6:30 AM", value="0", visible=True, frame=(340, 270, 52, 32)),
+                    _ax_node("n4", role="switch", label="7:00 AM", value="1", visible=True, frame=(340, 340, 52, 32)),
+                ),
+            )
+            sess.live_ax.get_fresh_tree = AsyncMock(return_value=(ax_tree, None))
+            snap = await sess._refresh_world(need_ocr=False)
+            self.assertEqual(snap.app["bundle_id"], "com.apple.mobiletimer")
+            self.assertIsNotNone(sess.world.visual_state)
+            self.assertFalse(sess.world.visual_state.ocr_ran)
+            video.screen.assert_not_called()
+
+            # start_live_ax runs concurrently and aclose cleans up cleanly
+            started = asyncio.Event()
+
+            async def _fake_start(*args, **kwargs):
+                started.set()
+                await asyncio.sleep(5)
+                return True
+
+            sess.live_ax.start = AsyncMock(side_effect=_fake_start)
+            sess.start_live_ax(transport="wifi")
+            await asyncio.wait_for(started.wait(), 1.0)
+            await sess.aclose()
 
 
 if __name__ == "__main__":
