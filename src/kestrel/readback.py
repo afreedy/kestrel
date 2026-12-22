@@ -31,11 +31,27 @@ def complete(lines, text):
     )
 
 
+_IOS_PUNCT_TABLE = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u00a0": " ",
+})
+
+
+def normalize_ios_punctuation(text: str) -> str:
+    """Fold iOS Smart Punctuation quotes and non-breaking spaces without touching letters or digits."""
+    return text.translate(_IOS_PUNCT_TABLE)
+
+
 def same_value(seen, text):
+    seen_norm = normalize_ios_punctuation(seen)
+    text_norm = normalize_ios_punctuation(text)
     # Chinese OCR drops or adds spaces between characters; only CJK gets this leeway.
-    if CJK.search(text):
-        return re.sub(r"\s+", "", seen) == re.sub(r"\s+", "", text)
-    return seen == text
+    if CJK.search(text_norm):
+        return re.sub(r"\s+", "", seen_norm) == re.sub(r"\s+", "", text_norm)
+    return seen_norm == text_norm
 
 
 SEARCH_GLYPH = re.compile(r"^(?:[^\w\s]{1,2}|[QqL]-?)\s+")
@@ -354,7 +370,21 @@ def ax_header_anchor(snapshot, a, *, geometry=None):
     return None
 
 
-def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None):
+def _ax_header_matches_name(label: str | None, guard: str, *, is_header: bool) -> bool:
+    if not label or not guard:
+        return False
+    raw = label.strip()
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    candidates = {raw, first_line}
+    if is_header:
+        for cand in list(candidates):
+            for suffix in (" x", " *", " ›", " >"):
+                if cand.endswith(suffix):
+                    candidates.add(cand[:-len(suffix)].strip())
+    return any(same_value(cand, guard) for cand in candidates)
+
+
+def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None, fresh_header=None):
     """Verify protected send target from AX text/header + pixel stability (no OCR required).
 
     Returns Match((x, y), button, "scoped_point_ax") on verified AX match.
@@ -378,10 +408,21 @@ def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None):
         if getattr(s, "ocr_ran", True) and visible_state(s):
             return Miss("handoff_required")
 
-    if header_scope(previous, a) and not header_pixels_stable(previous, current, a):
-        return Miss("context_unverified")
-
     anchor = ax_header_anchor(snapshot, a, geometry=geom)
+    is_header = header_scope(previous, a)
+    if is_header and not header_pixels_stable(previous, current, a):
+        # Allow a live AX-revalidated header anchor when only a subtitle (e.g. "typing...") animated.
+        header_revalidated = (
+            anchor is not None
+            and fresh_header is not None
+            and fresh_header.visible is not False
+            and fresh_header.enabled is not False
+            and not fresh_header.secure
+            and _ax_header_matches_name(fresh_header.label, (a.get("guard") or "").strip(), is_header=True)
+        )
+        if not header_revalidated:
+            return Miss("context_unverified")
+
     if anchor is not None:
         if overlaps(anchor.visible_bounds, box) or overlaps(anchor.visible_bounds, button):
             return Miss("context_unverified")

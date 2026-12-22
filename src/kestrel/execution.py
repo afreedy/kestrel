@@ -1100,6 +1100,10 @@ class LiveAXManager:
             world.record_source_failure("ax", f"subscription_start_failed:{type(exc).__name__}")
             return False
 
+    def prefer_dump(self, bundle_id: str | None) -> None:
+        if bundle_id:
+            self._prefer_dump_bundles.add(bundle_id)
+
     def mark_input(self) -> None:
         self.last_input_ns = time.monotonic_ns()
         self._tree_ready.clear()
@@ -1220,10 +1224,11 @@ class LiveAXManager:
         # The fixed foreground probe can land in blank space. A full tree may
         # already have arrived on the independent subscription during the poll.
         empty = tree is not None and not any(not n.is_application and n.visible is not False for n in tree.nodes)
+        tree_bundle = (tree.apps[0].bundle_id if tree is not None and tree.apps else None) or bundle_hint
         if mode == "snapshot" and (err in ("no_ax_hit", "timed_out") or empty):
             reason = err or "empty_tree"
-            if bundle_hint:
-                self._prefer_dump_bundles.add(bundle_hint)
+            if tree_bundle:
+                self._prefer_dump_bundles.add(tree_bundle)
             if self._cache_refusal(world) is None:
                 self.served_from_subscription += 1
                 self.last_decision = f"subscription_after:{reason}"
@@ -1243,13 +1248,15 @@ class LiveAXManager:
                 timeout_s=rem_budget if timeout_s is None else min(timeout_s, rem_budget),
             )
             mode = "dump"
+            if tree is not None and tree.apps:
+                self._prefer_dump_bundles.add(tree.apps[0].bundle_id)
             if err == "timed_out" and self._cache_refusal(world) is None:
                 self.served_from_subscription += 1
                 self.last_decision = f"subscription_after:{reason}"
                 return world.latest_ax, None
-        elif mode == "snapshot" and tree is not None and tree.truncated and bundle_hint:
+        elif mode == "snapshot" and tree is not None and tree.truncated and tree_bundle:
             # Explicit snapshot was truncated on this app; prefer subscribed dump on later polls.
-            self._prefer_dump_bundles.add(bundle_hint)
+            self._prefer_dump_bundles.add(tree_bundle)
         if tree is None and err == "timed_out" and self.subscription_active:
             # Never drop to ocr:ax_unavailable when a valid subscribed tree for this input
             # generation is already held (iOS won't re-push an unchanged screen).

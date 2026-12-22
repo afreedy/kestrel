@@ -335,8 +335,118 @@ class AXFirstPrepareMessageAndVerifiedTap(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["verified"], res)
         self.assertEqual(res["verify_source"], "ax_state")
 
+    async def test_prepare_message_reuses_ax_snapshot_after_think_gap_and_handles_typing_subtitle(self):
+        img1 = _make_chat_image()
+        # Simulate an animated "typing..." subtitle changing pixels in the lower header band.
+        img2 = _make_chat_image()
+        draw = ImageDraw.Draw(img2)
+        draw.rectangle((160, 96, 260, 114), fill=(90, 90, 95))
+
+        f1 = _pixel_frame(img1, arrived_ns=time.monotonic_ns())
+        f2 = _pixel_frame(img2, arrived_ns=time.monotonic_ns() + 10_000_000)
+        self.video.publish(f1)
+        self.sess.previous = self.video.raw_screen()
+        self.sess.token = "frame1"
+
+        hdr_tok = AXTranslationObject(pid=1, object_id=10)
+        fld_tok = AXTranslationObject(pid=1, object_id=42)
+        hdr_node = _node("hdr", "button", "Alex\nlast seen recently", (120, 62, 200, 36), translation=hdr_tok, idx=0)
+        fld_node = _node("composer", "text_field", None, (75, 892, 255, 36), value="you\u2019re on time", translation=fld_tok, idx=1)
+        send_node = _node("send", "button", "Send", (375, 892, 32, 32), idx=2)
+        # Snapshot is 4.5s old (> previous 2s limit, < 15s quiet window) at same input_generation.
+        old_ns = time.monotonic_ns() - int(4_500 * 1e6)
+        tree = AXTreeSnapshot(
+            mode="subscribed_full",
+            generation=1,
+            input_generation=self.sess.world.input_generation,
+            requested_ns=old_ns,
+            arrived_ns=old_ns,
+            latency_ms=5.0,
+            apps=(AXAppInfo(pid=1, bundle_id="ph.telegra.Telegraph"),),
+            root_keys=("1:n0",),
+            nodes=(hdr_node, fld_node, send_node),
+        )
+        self.sess.live_ax.get_fresh_tree = AsyncMock(return_value=(tree, None))
+        await self.sess._build_structured_snapshot(self.sess.previous, view="elements")
+        self.sess.live_ax.get_fresh_tree.reset_mock()
+
+        self.video.publish(f2)
+        self.sess._raw_screen = AsyncMock(return_value=Screen(f2, (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False))
+        self.sess.ax_reader.read_element_state = AsyncMock(return_value=(fld_node, None))
+        # Live header revalidation confirms recipient is still "Alex" (subtitle changed to "typing...").
+        typing_hdr = replace(hdr_node, label="Alex\ntyping...")
+        self.sess.ax_reader.revalidate = AsyncMock(return_value=(True, "ok", typing_hdr))
+
+        args = {
+            "op": "verify_field",
+            "frame": "frame1",
+            "guard": "Alex",
+            "context_box": [0, 50, 440, 136],
+            "text": "you're on time",
+            "field_box": [72, 888, 330, 932],
+            "x": 391,
+            "y": 908,
+        }
+        with patch.object(self.video, "recognize_frame", side_effect=AssertionError("OCR must not run")):
+            res = await self.sess.run(args)
+        self.assertTrue(res["verified"], res)
+        self.assertEqual(res["verify_source"], "ax_state")
+        # Reused cached AX snapshot without polling a full tree!
+        self.sess.live_ax.get_fresh_tree.assert_not_awaited()
+        self.sess.ax_reader.read_element_state.assert_awaited_once()
+        self.sess.ax_reader.revalidate.assert_awaited_once()
+
+        # If header actually switched to a different recipient, must still fail closed.
+        switched_hdr = replace(hdr_node, label="Jordan\ntyping...")
+        self.sess.ax_reader.revalidate = AsyncMock(return_value=(True, "ok", switched_hdr))
+        self.sess.token = "frame2"
+        self.sess.previous = Screen(f1, (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
+        res_bad = await self.sess.run(dict(args, frame="frame2"))
+        self.assertEqual(res_bad.get("error"), "context_unverified")
+
 
 class FastAXOptimizations(unittest.IsolatedAsyncioTestCase):
+    async def test_smart_punctuation_verifies_in_one_rtt_without_ocr(self):
+        video = Video(geometry=DEFAULT_GEOMETRY, lazy_ocr=True)
+        img = _make_chat_image()
+        f1 = _pixel_frame(img, arrived_ns=time.monotonic_ns())
+        video.publish(f1)
+
+        dev = _FakeAlarmDevice()
+        dev.video = video
+        dev.info = Mock(rsd=Mock())
+        dev.focus_and_type_fast = AsyncMock(return_value=Result(0.0, 1.0, 2.0, 1, 0.0))
+        sess = Session(dev)
+        sess.route_memory = Mock()
+
+        tok = AXTranslationObject(pid=1, object_id=78)
+        before_field = _node("f1", "text_field", "Message", (75, 892, 255, 36), value=None, translation=tok)
+        # iOS Smart Punctuation converts ASCII apostrophe to curly right single quote.
+        after_field = replace(before_field, value="you\u2019re on time")
+        tree = AXTreeSnapshot(
+            mode="subscribed_full",
+            generation=1,
+            input_generation=0,
+            requested_ns=1,
+            arrived_ns=time.monotonic_ns(),
+            latency_ms=5.0,
+            apps=(AXAppInfo(pid=1, bundle_id="ph.telegra.Telegraph"),),
+            root_keys=("1:n0",),
+            nodes=(before_field,),
+        )
+        sess.live_ax.get_fresh_tree = AsyncMock(return_value=(tree, None))
+        sess.ax_reader.read_element_state = AsyncMock(return_value=(after_field, None))
+        sess._raw_screen = AsyncMock(return_value=Screen(f1, (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False))
+
+        with patch("kestrel.session.unlocked", new=AsyncMock(return_value=True)), \
+             patch.object(video, "recognize_frame", side_effect=AssertionError("OCR must not run")):
+            res = await sess.run({"op": "type", "label": "Message", "text": "you're on time"})
+
+        self.assertEqual(res.get("routed"), "ax")
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["verification"]["source"], "ax_state")
+        self.assertEqual(sess.live_ax.get_fresh_tree.await_count, 1)
+        sess.ax_reader.read_element_state.assert_awaited_once()
     async def test_single_rtt_post_type_verification_skips_full_tree_poll_and_ocr(self):
         video = Video(geometry=DEFAULT_GEOMETRY, lazy_ocr=True)
         img = _make_chat_image()

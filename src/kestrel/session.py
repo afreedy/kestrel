@@ -806,6 +806,7 @@ class Session:
             if hint is not None and hint.ax_coverage == "none" and hint.successes >= 1:
                 skip_ax_by_route = True
 
+        self.world.set_expected_bundle(self.last_launch)
         ax_tree = None
         if rsd is not None and ax_hint != "off" and not skip_ax_by_route:
             mode = "dump" if ax_hint == "dump" else "snapshot"
@@ -872,6 +873,7 @@ class Session:
             ax_hint=ax_hint,
             bundle_id=self.last_launch,
         )
+        self.world.set_expected_bundle(self.last_launch)
         ax_tree = None
         ax_fallback_code = None
         rsd = getattr(getattr(self.device, "info", None), "rsd", None)
@@ -1141,6 +1143,7 @@ class Session:
             if _unique_hint(screen, label, region) is None:
                 break
             prior_bundle = snap.app.get("bundle_id")
+            self.live_ax.prefer_dump(prior_bundle)
             snap, ax_error = await self._build_structured_snapshot(
                 screen, ax_hint="dump", after_ns=snap.timestamps.get("ax_arrived_ns") or 0,
             )
@@ -1596,6 +1599,17 @@ class Session:
                 ax_check = readback.protected_target_ax(
                     self.previous, current_raw, a, proof_snap, fresh_field=fresh_field
                 )
+                if isinstance(ax_check, Miss) and ax_check.reason == "context_unverified" and rsd_rev is not None:
+                    hdr_ctrl = readback.ax_header_anchor(proof_snap, a, geometry=geom)
+                    if hdr_ctrl is not None and hdr_ctrl.ax_node is not None and hdr_ctrl.ax_node.translation is not None:
+                        ok_hdr, _, fresh_hdr = await self.ax_reader.revalidate(
+                            rsd_rev, hdr_ctrl.ax_node, geometry=geom, timeout_s=1.5
+                        )
+                        if ok_hdr and fresh_hdr is not None:
+                            ax_check = readback.protected_target_ax(
+                                self.previous, current_raw, a, proof_snap,
+                                fresh_field=fresh_field, fresh_header=fresh_hdr,
+                            )
                 if isinstance(ax_check, Miss) and ax_check.reason == "ax_unavailable":
                     current_ocr = await self._ensure_ocr_screen(current_raw)
                     prev_ocr = await self._ensure_ocr_screen(self.previous)
@@ -1737,11 +1751,12 @@ class Session:
                 if rsd_vf is not None and getattr(b.video, "still", False) is not True:
                     cached_snap = self.refs.latest
                     arrived_vf = (cached_snap.timestamps.get("ax_arrived_ns") if cached_snap else None) or 0
+                    vf_cache_ms = getattr(self.live_ax, "quiet_subscription_ms", 15000.0)
                     if (
                         cached_snap is not None
                         and cached_snap.input_generation == self._input_generation
                         and _has_ax_controls(cached_snap)
-                        and time.monotonic_ns() - arrived_vf <= 2_000_000_000
+                        and time.monotonic_ns() - arrived_vf <= vf_cache_ms * 1e6
                     ):
                         ax_snap = cached_snap
                     else:
@@ -1759,6 +1774,27 @@ class Session:
                         ax_checked = readback.protected_target_ax(
                             prev_screen, current_raw, a, ax_snap, fresh_field=fresh_field
                         )
+                        if isinstance(ax_checked, Miss) and ax_checked.reason == "context_unverified":
+                            # Animated chat subtitle (e.g. "typing...") can move header pixels;
+                            # revalidate the AX header anchor live to prove the recipient is unchanged.
+                            hdr_ctrl = readback.ax_header_anchor(ax_snap, a, geometry=geom)
+                            if (
+                                hdr_ctrl is not None
+                                and hdr_ctrl.ax_node is not None
+                                and hdr_ctrl.ax_node.translation is not None
+                            ):
+                                ok_hdr, _, fresh_hdr = await self.ax_reader.revalidate(
+                                    rsd_vf, hdr_ctrl.ax_node, geometry=geom, timeout_s=1.5
+                                )
+                                if ok_hdr and fresh_hdr is not None:
+                                    ax_checked = readback.protected_target_ax(
+                                        prev_screen,
+                                        current_raw,
+                                        a,
+                                        ax_snap,
+                                        fresh_field=fresh_field,
+                                        fresh_header=fresh_hdr,
+                                    )
                         if not isinstance(ax_checked, Miss):
                             self.lessons.record(current_raw, a, None)
                             data = await self.snapshot(current_raw, start)
@@ -2298,8 +2334,6 @@ class Session:
                     ).to_dict(),
                 }
                 return data
-            # Fast input leaves b.last pointing at a pre-action screen.
-            after_vis = await self._raw_screen(time.monotonic_ns())
             # Plain-text expectations keep the OCR engine's exact-line semantics and wait on the
             # stream like a label tap does. Routed typing verifies via single-RTT AX first.
             text_expect = isinstance(expect_val, str)
@@ -2310,10 +2344,20 @@ class Session:
             early_ax = False
             probe_snap = None
             if routed_type and ctrl.ax_node is not None and ctrl.ax_node.translation is not None and rsd is not None:
-                # Single-RTT element attribute read (~100 ms) instead of a full 400-node AX snapshot + OCR.
+                # Overlap post-input raw frame capture with the first 1-RTT AX element read.
+                after_vis, (fresh_el, _) = await asyncio.gather(
+                    self._raw_screen(time.monotonic_ns()),
+                    self.ax_reader.read_element_state(rsd, ctrl.ax_node, timeout_s=1.2),
+                )
                 for poll_idx in range(2):
-                    fresh_el, _ = await self.ax_reader.read_element_state(rsd, ctrl.ax_node, timeout_s=1.2)
-                    if fresh_el is not None and fresh_el.value is not None and fresh_el.value == plan.expected_final_value:
+                    if poll_idx > 0:
+                        await asyncio.sleep(0.18)
+                        fresh_el, _ = await self.ax_reader.read_element_state(rsd, ctrl.ax_node, timeout_s=1.2)
+                    if (
+                        fresh_el is not None
+                        and fresh_el.value is not None
+                        and readback.same_value(fresh_el.value, plan.expected_final_value)
+                    ):
                         early_ax = True
                         probe_snap = self._screen_with_ax_update(active_snap, ctrl, fresh_el)
                         self.refs.record(probe_snap)
@@ -2323,8 +2367,11 @@ class Session:
                             capture_mode=self.capture_manager.current_mode,
                         )
                         break
-                    if poll_idx == 0 and not self.stop_reason():
-                        await asyncio.sleep(0.18)
+                    if self.stop_reason():
+                        break
+            else:
+                # Fast input leaves b.last pointing at a pre-action screen.
+                after_vis = await self._raw_screen(time.monotonic_ns())
             if (text_expect or routed_type) and not early_ax:
                 after_vis = await self._ensure_ocr_screen(after_vis)
                 before_ocr = await self._ensure_ocr_screen(current)
@@ -2339,7 +2386,11 @@ class Session:
                     # The AX value is the strongest evidence for typed text. Check it before waiting on OCR.
                     probe_snap, _ = await self._build_structured_snapshot(after_vis, view="elements")
                     probe = _same_control(probe_snap, ctrl)
-                    early_ax = probe is not None and probe.value is not None and probe.value == plan.expected_final_value
+                    early_ax = (
+                        probe is not None
+                        and probe.value is not None
+                        and readback.same_value(probe.value, plan.expected_final_value)
+                    )
                 if not early_ax:
                     after_vis = await self._wait_screen(after_vis, _text_check, wait_s)
                 text_ok = _text_check(after_vis)
@@ -2392,7 +2443,11 @@ class Session:
                 )
             elif routed_type:
                 same = _same_control(after_snap, ctrl)
-                ax_ok = same is not None and same.value is not None and same.value == plan.expected_final_value
+                ax_ok = (
+                    same is not None
+                    and same.value is not None
+                    and readback.same_value(same.value, plan.expected_final_value)
+                )
                 ver_res = VerificationResult(
                     met=bool(text_ok or ax_ok),
                     outcome="verified" if (text_ok or ax_ok) else "failed",
