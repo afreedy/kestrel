@@ -369,7 +369,7 @@ COMMON_PROPS = {
     "within": string("Container, sheet, section, or row context name", 128),
     "state": obj({"enabled": BOOL, "selected": BOOL, "focused": BOOL}),
     "mode": string("Text entry mode. Replace requires an empty field.", enum=["replace", "append"]),
-    "multiline": BOOL,
+    "multiline": {**BOOL, "description": "type only. Allow line breaks, up to 1000 characters. Pastes, so it needs clipboard permission."},
     "expect": {
         "oneOf": [
             string("Optional text expected after action or to wait for"),
@@ -462,7 +462,7 @@ SCHEMA = obj(
         "recipient": string("prepare_message only. Exact visible recipient, excluding mute icons and navigation chevrons."),
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
-        "capture": string("Omit for default Mirror video on USB and Wi-Fi. Use still at session start for camera, microphone, playback or call tasks, because Mirror blocks the camera and microphone.", enum=["video", "still"]),
+        "capture": string("Omit for default Mirror video on USB and Wi-Fi. Mirror blocks the camera and microphone, so use still for camera, microphone, playback or call steps. Passing a different value switches the open session in place. Still cannot type or drag.", enum=["video", "still"]),
         "close": BOOL,
         "scope": string("Optional app/screen scope for goal or set_all (e.g. Clock.Alarms)", 128),
         "goal_action": string("Action kind for op=goal", enum=["tap", "type"]),
@@ -992,7 +992,11 @@ def validate_step(
             multiline = bool(args.get("multiline"))
             valid_chars = all(c.isprintable() or (multiline and c == "\n") for c in raw_text)
             if len(raw_text) > (1000 if multiline else 256) or not valid_chars:
-                raise ValueError("Type 1 to 256 printable characters on one line")
+                raise ValueError(
+                    "Type up to 1000 printable characters with line breaks"
+                    if multiline
+                    else "Type 1 to 256 printable characters on one line. Set multiline=true for line breaks"
+                )
         if not (
             args.get("label")
             or args.get("near")

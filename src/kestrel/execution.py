@@ -26,6 +26,7 @@ Implements Items 19-28 of the Kestrel upgrade plan:
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import deque
 from dataclasses import dataclass, field
 import re
@@ -35,6 +36,7 @@ from typing import Any, Literal
 from .ax_remote import AXNode, AXTreeSnapshot, RemoteAXClient, RemoteAXError
 from .config import needs_review
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
+from .keyboard_hid import hid_typeable, pasteable
 from .screen import region_p90_diff
 from .snapshot import ControlNode, ScreenSnapshot
 
@@ -405,6 +407,8 @@ class TextEntryPlan:
     existing_value: str | None
     expected_final_value: str | None
     warnings: tuple[str, ...] = ()
+    # Set when the chosen input method cannot carry this text. Callers withhold before any input.
+    entry_refusal: str | None = None
 
 
 def plan_text_entry(
@@ -443,6 +447,13 @@ def plan_text_entry(
     elif context_label and needs_review(context_label):
         consequential = True
 
+    entry_refusal = None
+    if text and mode != "clear":
+        if use_paste:
+            entry_refusal = None if pasteable(text) else "text_entry_unsupported"
+        elif not hid_typeable(text):
+            entry_refusal = "clipboard_permission_required"
+
     if mode == "clear":
         expected = ""
     elif mode == "append":
@@ -461,6 +472,7 @@ def plan_text_entry(
         existing_value=existing,
         expected_final_value=expected,
         warnings=tuple(warnings),
+        entry_refusal=entry_refusal,
     )
 
 
@@ -987,6 +999,10 @@ class SingleInputDriverGuard:
             )
         self._last_touch_driver = driver
 
+    @property
+    def uncertain_touch_pending(self) -> bool:
+        return self._uncertain_touch_pending
+
     def mark_touch_uncertain(self) -> None:
         self._uncertain_touch_pending = True
 
@@ -1005,13 +1021,28 @@ class LiveAXManager:
         self,
         reader: IsolatedAXReader | None = None,
         *,
-        stale_subscription_ms: float = 1500.0,
+        stale_subscription_ms: float | None = None,
+        post_input_settle_ms: float = 300.0,
     ):
         self.reader = reader or IsolatedAXReader()
+        # Agents usually take 3 to 6 s between calls. A quiet subscribed screen stays valid until
+        # iOS pushes a change or Kestrel sends input, so the cache window has to cover that gap.
+        if stale_subscription_ms is None:
+            try:
+                stale_subscription_ms = float(os.getenv("KESTREL_LIVE_AX_STALE_MS", "5000"))
+            except ValueError:
+                stale_subscription_ms = 5000.0
         self.stale_subscription_ms = stale_subscription_ms
+        # A pushed dump can describe the screen from just before an input yet arrive just after it.
+        # WorldModel stamps trees with the generation current at arrival, so ignore early pushes.
+        self.post_input_settle_ms = post_input_settle_ms
         self._sub_client: RemoteAXClient | None = None
         self._world = None
         self.subscription_failures = 0
+        self.last_input_ns = 0
+        self.served_from_subscription = 0
+        self.polled = 0
+        self.last_decision: str | None = None
 
     @property
     def subscription_active(self) -> bool:
@@ -1041,9 +1072,44 @@ class LiveAXManager:
             return False
 
     def mark_input(self) -> None:
+        self.last_input_ns = time.monotonic_ns()
         self.reader.mark_input()
         if self._sub_client is not None:
             self._sub_client.mark_input()
+
+    def _cache_refusal(self, world) -> str | None:
+        """Why the latest subscribed tree cannot stand in for a fresh read, or None if it can."""
+        if not self.subscription_active:
+            return "subscription_inactive"
+        tree = world.latest_ax
+        ax_obs = world.observation("ax")
+        if tree is None or ax_obs is None or not ax_obs.valid:
+            return "no_tree"
+        if not str(getattr(tree, "mode", "")).startswith("subscribed"):
+            return "not_subscribed_tree"
+        if ax_obs.input_generation != world.input_generation:
+            return "input_since_tree"
+        arrived = getattr(tree, "arrived_ns", 0) or ax_obs.observed_at_ns
+        if self.last_input_ns and arrived < self.last_input_ns + self.post_input_settle_ms * 1e6:
+            return "tree_within_input_settle"
+        if ax_obs.age_ms() > self.stale_subscription_ms:
+            return "tree_too_old"
+        return None
+
+    def telemetry(self) -> dict[str, Any]:
+        client = self._sub_client
+        last_push = getattr(client, "last_notification_ns", 0) if client is not None else 0
+        return {
+            "subscription_active": self.subscription_active,
+            "notifications": self.notification_count,
+            "unsolicited": getattr(client, "unsolicited_count", 0) if client is not None else 0,
+            "subscription_failures": self.subscription_failures,
+            "last_push_age_ms": round((time.monotonic_ns() - last_push) / 1e6) if last_push else None,
+            "served_from_subscription": self.served_from_subscription,
+            "polled": self.polled,
+            "last_decision": self.last_decision,
+            "stale_after_ms": self.stale_subscription_ms,
+        }
 
     async def get_fresh_tree(
         self,
@@ -1056,17 +1122,14 @@ class LiveAXManager:
         timeout_s: float | None = None,
     ) -> tuple[AXTreeSnapshot | None, str | None]:
         """Return a fresh live-subscribed AX tree if current, else fall back to bounded polling."""
-        ax_obs = world.observation("ax")
-        if (
-            self.subscription_active
-            and world.latest_ax is not None
-            and ax_obs is not None
-            and ax_obs.valid
-            and ax_obs.input_generation == world.input_generation
-            and ax_obs.age_ms() <= self.stale_subscription_ms
-        ):
+        refusal = self._cache_refusal(world)
+        if refusal is None:
+            self.served_from_subscription += 1
+            self.last_decision = "subscription"
             return world.latest_ax, None
 
+        self.polled += 1
+        self.last_decision = f"poll:{refusal}"
         tree, err = await self.reader.read_snapshot(
             rsd,
             transport=transport,

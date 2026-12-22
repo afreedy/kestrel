@@ -597,6 +597,46 @@ class TestP1GoalExecutorAndP2P3Features(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hint.verify_channel, "ax_state")
             self.assertEqual(hint.successes, 4)
 
+    async def test_set_all_keeps_scrolling_past_the_second_page(self):
+        dev = _FakeAlarmDevice()
+        dev.pages.append(
+            [
+                ["8:30 AM", "alarm.6", True, 200.0],
+                ["9:00 AM", "alarm.7", True, 270.0],
+                ["9:30 AM", "alarm.8", True, 340.0],
+            ]
+        )
+        wm = WorldModel()
+        vr = VerifyRouter()
+        ex = GoalExecutor(
+            world=wm,
+            guard=PreconditionGuard(vr),
+            router=ActionRouter(device=dev),
+            verifier=vr,
+            recovery=RecoveryEngine(vr),
+        )
+        seq = [0]
+
+        async def _refresh(_need_ocr: bool):
+            seq[0] += 1
+            wm.ingest_snapshot(dev.current_snapshot(seq[0], wm.input_generation), screen=_make_screen())
+
+        res = await ex.execute_set_all(
+            {
+                "op": "set_all",
+                "target": {"role": "switch", "checked": True},
+                "desired": {"checked": False},
+                "max_actions": 30,
+                "max_scrolls": 6,
+            },
+            refresh=_refresh,
+        )
+        self.assertEqual(dev.page_idx, 2)
+        self.assertFalse(any(row[2] for page in dev.pages for row in page))
+        self.assertEqual(res["coverage"]["changed_count"], 6)
+        self.assertEqual(res["coverage"]["status"], "complete")
+        self.assertTrue(res["coverage"]["reached_end_of_list"])
+
     async def test_set_all_reports_partial_truncated_when_ax_tree_truncated(self):
         dev = _FakeAlarmDevice(truncated=True)
         wm = WorldModel()

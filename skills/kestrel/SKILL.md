@@ -15,12 +15,12 @@ For requested installation, follow the [agent installation guide](https://github
 
 Leave `capture` unset for the default Mirror video on USB and Wi-Fi. If diagnosing capture speed, check `startup.engine` on the first result. The accepted capture values are `video` and `still`.
 
-Choose the mode before opening the session. It applies until the session closes.
+The first call picks the mode. Pass the other value on a later call, usually `{"op":"observe","capture":"still"}`, to switch the open session in place. Check `capture_switched`.
 
 - **Mirror video (default):** navigation, search, typing, scrolling, feeds and timed games. While it runs, iOS withholds the camera and microphone from Camera, Voice Memos and similar apps, so the viewfinder goes black and recordings come out empty.
 - **Still (`"capture":"still"`):** taking photos or video, camera screens in other apps, recording audio or voice notes, playback checks and tasks during a call. It is slower but leaves the sensors free.
 
-For a mixed task, do the fast part in Mirror, close the session, then open a fresh still session for the camera or microphone part. If a Mirror session fails with `media_in_use`, a sensor app is already in the foreground. Details and symptoms are in [capture modes](https://github.com/afreedy/kestrel/blob/main/docs/CAPTURE.md).
+For a mixed task, start in Mirror, then switch the same session to still for the camera or microphone part. Still cannot type or drag, so switch back with `"capture":"video"` before typing. If a Mirror session fails with `media_in_use`, a sensor app is already in the foreground. Details and symptoms are in [capture modes](https://github.com/afreedy/kestrel/blob/main/docs/CAPTURE.md).
 
 Batch the longest predictable sequence of launches, taps, typing, scrolling and waits. Plan up to 32 actions including repeated swipes. The default budget is 12 seconds. For a longer predictable path use `budget_ms` up to 25000. Skip a separate help call, preliminary screenshot and connection check. For example, to open Stopwatch and leave the phone free afterward, use one call.
 
@@ -32,11 +32,13 @@ If the task depends on what is already open, observe once. Keep the same session
 
 ## Choose the shortest reliable path
 
+- For one control's state, such as a selected tab, a switch or a field value, use `op=goal` with a `postcondition`. It skips work already done and verifies the result. For the same toggle across a list, use `op=set_all`.
+- For text with line breaks, pass `multiline:true` on `type`. It pastes, so it needs clipboard permission.
 - Prefer the app's search to scrolling. Use `{"op":"type","label":"Search","text":"Oslo"}` to focus and type together. Check the full value, `input_method` and `verified`. Use `clipboard:false` for paced ASCII keys when paste is unsuitable. Never retype a partial entry blindly.
 - Tap visible text by `label`. Narrow duplicates with `region` or `near`. For icons, anchor to nearby text with `offset_x` and `offset_y`, or use reviewed portrait coordinates and the latest `frame`. Put the frame on the batch. After the first step use live targets.
 - Use `expect` for known transitions, `when` for optional steps and `stable_ms` when the result moves. Use `swipe` with `until` and `max_swipes` to find a label. A stalled list may still have more items.
 - Read every step result. Request `final_only:false` only when intermediate images matter. Use `inspect` for rows, switches and crops. Check offered recipes against the current task before reusing them.
-- Avoid video during phone calls. To check playback, close the live session and start a fresh `sample` with `capture:"still"`. Check title and visible progress. A timer cannot establish audible sound.
+- Avoid video during phone calls. To check playback, switch to `capture:"still"` and use `sample`. Check title and visible progress. A timer cannot establish audible sound.
 
 ## Review and recover
 

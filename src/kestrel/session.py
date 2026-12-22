@@ -19,7 +19,7 @@ import threading
 from pymobiledevice3.remote.core_device.hid_service import KEYBOARD_ATTACH_SETTLE_SECONDS
 
 from . import actions, feeds, plans, readback, screen as ocr, visual_check, workflow
-from .keyboard_hid import sensitive_field
+from .keyboard_hid import hid_typeable, pasteable, sensitive_field
 from .bridge import (
     AppServiceService,
     DeviceInfoService,
@@ -1222,6 +1222,14 @@ class Session:
         return data
 
     async def run(self, a):
+        data = await self._run_op(a)
+        # A pending uncertain touch blocks new input until a fresh observation. An explicit observe
+        # that returned a screen is that observation, so the agent can replan from it.
+        if a.get("op") == "observe" and not data.get("error") and data.get("frame"):
+            self.input_guard.reconcile_after_observation()
+        return data
+
+    async def _run_op(self, a):
         a = plans.checked_expectation(a)
         if wants_cjk(a):
             ocr.use_cjk()
@@ -1234,6 +1242,11 @@ class Session:
         self._stages = {}
         if isinstance(b.video, Video):
             b.video.wake()
+        if op in ("tap", "type", "swipe", "control", "launch", "goal", "set_all") and self.input_guard.uncertain_touch_pending:
+            out = await self.withheld("uncertain_touch_unreconciled", start, args=a)
+            out["recovery"] = "An earlier input had an uncertain outcome. Observe, check whether it took effect, then replan."
+            out["next_call"] = {"op": "observe"}
+            return out
         b.phase = "preflight"
         proof, self.proof = self.proof, None
         pending, self.search = self.search, None
@@ -1256,7 +1269,13 @@ class Session:
         if getattr(b.video, "still", False) is True and (
             op == "type" or a.get("action") in (*actions.KEYS, "search", "paste", "drag")
         ):
-            return await self.withheld("requires_video_keyboard_or_drag", start)
+            out = await self.withheld("requires_video_keyboard_or_drag", start)
+            out["recovery"] = (
+                "Still capture cannot type or drag. Switch this session with observe(capture=video), "
+                "then run only the unfinished steps."
+            )
+            out["next_call"] = {"op": "observe", "capture": "video"}
+            return out
         if self.last_launch and op in ("control", "tap", "swipe", "inspect"):
             self.last_launch = None
         if a.get("changed") and self.previous is None:
@@ -1444,6 +1463,7 @@ class Session:
             view_payload = format_snapshot_view(struct_snap, view=view_mode, previous=prev_snap)
             if ax_fallback:
                 view_payload["ax_fallback"] = ax_fallback
+            view_payload["live_ax"] = self.live_ax.telemetry()
             data.update(view_payload)
             if view_mode in ("elements", "changes_since"):
                 data.pop("jpeg", None)
@@ -1497,6 +1517,18 @@ class Session:
                 index=a.get("index"),
             )
             sem_res = resolve_semantic_target(query, active_snap, registry=self.refs, geometry=geom)
+            if isinstance(sem_res, SemanticMiss) and sem_res.reason == "source_disagreement":
+                # AX and the video frame disagree, usually because the frame lags a transition AX
+                # already reports. Wait for one newer frame and re-fuse once before giving up.
+                t_fresh = time.monotonic()
+                try:
+                    fresh_vis = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+                except TimeoutError:
+                    fresh_vis = None
+                if fresh_vis is not None:
+                    active_snap, _ = await self._build_structured_snapshot(fresh_vis, view="elements")
+                    sem_res = resolve_semantic_target(query, active_snap, registry=self.refs, geometry=geom)
+                snap_ms += (time.monotonic() - t_fresh) * 1000.0
             if isinstance(sem_res, SemanticMiss):
                 receipt = ActionReceipt(
                     op=op,
@@ -1602,11 +1634,27 @@ class Session:
                 needs_review(line.text) for line in overlapping_lines(current, sem_res.point, pad=8)
             ):
                 return await self.withheld("separate_authorization_required", start)
+            plan = None
             if op == "type":
                 try:
                     check_typing_target(current, sem_res.point)
                 except GuardMiss:
                     return await self.withheld("handoff_required", start)
+                # Plan and refuse before marking input so a withheld type leaves no phantom generation.
+                plan = plan_text_entry(
+                    text=a.get("text", ""),
+                    mode=a.get("mode", "replace"),
+                    control=ctrl,
+                    keyboard_visible=active_snap.keyboard_visible,
+                    clipboard_authorized=bool(a.get("clipboard")),
+                    context_label=ctrl.label,
+                )
+                if plan.entry_refusal:
+                    return await self.withheld(plan.entry_refusal, start, args=a)
+                if plan.consequential_warning and not a.get("_engine_approved"):
+                    return await self.withheld("separate_authorization_required", start, args=a)
+                if plan.needs_select_all_clear or plan.mode in ("clear", "submit"):
+                    return await self.withheld("field_review_required", start, args=a)
             self.input_guard.begin_touch("hid")
             self._note_input_dispatched(f"semantic_{op}")
             pt_x, pt_y = sem_res.point
@@ -1618,19 +1666,6 @@ class Session:
                 else:
                     timing = await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
             else:
-                mode = a.get("mode", "replace")
-                plan = plan_text_entry(
-                    text=a.get("text", ""),
-                    mode=mode,
-                    control=ctrl,
-                    keyboard_visible=active_snap.keyboard_visible,
-                    clipboard_authorized=bool(a.get("clipboard")),
-                    context_label=ctrl.label,
-                )
-                if plan.consequential_warning and not a.get("_engine_approved"):
-                    return await self.withheld("separate_authorization_required", start, args=a)
-                if plan.needs_select_all_clear or plan.mode in ("clear", "submit"):
-                    return await self.withheld("field_review_required", start, args=a)
                 if use_fast_hid:
                     timing = await b.focus_and_type_fast(
                         pt_x,
@@ -2030,6 +2065,13 @@ class Session:
             elif op == "type":
                 paste = a.get("clipboard", False)
                 input_method = "paste" if paste else "hid"
+                refusal = None
+                if paste and not pasteable(a["text"]):
+                    refusal = "text_entry_unsupported"
+                elif not paste and not hid_typeable(a["text"]):
+                    refusal = "clipboard_permission_required"
+                if refusal:
+                    return await self.withheld(refusal, start, args=a)
                 if raw_type:
                     field_guard = guard_for(prev_screen, a, geometry=geom)
 
@@ -2065,7 +2107,7 @@ class Session:
                         and b.last is not None
                         and not confirmed(b.last)
                         and readback.diagnose(prev_screen, b.last, a, match.point)["status"] == "absent"
-                        and a["text"].isascii()
+                        and hid_typeable(a["text"])
                         and readback.untouched(prev_screen, b.last, match.point)
                     ):
                         deadline = None
@@ -2160,6 +2202,7 @@ class Session:
             view_payload = format_snapshot_view(struct_snap, view=view_mode, previous=prev_snap)
             if ax_fallback:
                 view_payload["ax_fallback"] = ax_fallback
+            view_payload["live_ax"] = self.live_ax.telemetry()
             data.update(view_payload)
             if view_mode in ("elements", "changes_since"):
                 data.pop("jpeg", None)

@@ -13,8 +13,26 @@ def sensitive_field(label):
     ))
 
 
+MAX_LINE_CHARS = 256
+MAX_MULTILINE_CHARS = 1000
+
+
 def prefer_paste(text):
     return not (text.isascii() and text.isdigit() and len(text) <= 6)
+
+
+def pasteable(text):
+    """Paste carries line breaks as text and never presses Return. Keep the validator's limits."""
+    if not isinstance(text, str) or not text:
+        return False
+    if "\n" in text:
+        return len(text) <= MAX_MULTILINE_CHARS and all(c.isprintable() or c == "\n" for c in text)
+    return len(text) <= MAX_LINE_CHARS and text.isprintable()
+
+
+def hid_typeable(text):
+    """HID keys cover printable US ASCII on one line. Newlines would mean pressing Return."""
+    return isinstance(text, str) and 0 < len(text) <= MAX_LINE_CHARS and all(ch in _KEYS for ch in text)
 
 
 # USB HID keyboard usages for US ANSI keys.
@@ -28,11 +46,7 @@ _KEYS.update(
 
 
 def encode_text(text):
-    if (
-        not isinstance(text, str)
-        or not 0 < len(text) <= 256
-        or any(ch not in _KEYS for ch in text)
-    ):
+    if not hid_typeable(text):
         raise ValueError("Expected 1 to 256 printable US keyboard characters")
     return tuple(_KEYS[ch] for ch in text)
 

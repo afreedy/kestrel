@@ -90,6 +90,15 @@ def interruptible(args: dict) -> bool:
     )
 
 
+TYPING_RECOVERY = {
+    "clipboard_permission_required": "This text needs paste because it has line breaks or non-ASCII characters. "
+                                     "Nothing was typed. Drop clipboard=false or get clipboard permission, "
+                                     "or type plain ASCII on one line.",
+    "text_entry_unsupported": "Paste takes up to 256 characters on one line, or 1000 with multiline=true. "
+                              "Nothing was typed. Split the text into smaller entries.",
+}
+
+
 class MCPServer:
     """Self-contained JSON-RPC 2.0 MCP stdio server for Kestrel."""
 
@@ -201,13 +210,15 @@ class MCPServer:
             if any(sensitive_field(target.get(k)) for k in ("label", "exact_label", "near", "guard")):
                 return "handoff_required"
             value = step["text"]
+            # HID keys cover one line of US ASCII. Line breaks and other characters need paste.
+            needs_paste = not value.isascii() or "\n" in value
             if step.get("clipboard") is False or not prefer_paste(value):
-                if not value.isascii():
+                if needs_paste:
                     return "clipboard_permission_required"
                 step.pop("clipboard", None)
                 continue
             if self.confirm is None:
-                if not value.isascii() or step.get("clipboard"):
+                if needs_paste or step.get("clipboard"):
                     return "clipboard_permission_required"
                 continue
             paste.append(step)
@@ -358,7 +369,10 @@ class MCPServer:
 
             error = self._authorize_typing(args)
             if error:
-                return result_content({"error": error, "executed": False})
+                reply = {"error": error, "executed": False}
+                if error in TYPING_RECOVERY:
+                    reply["recovery"] = TYPING_RECOVERY[error]
+                return result_content(reply)
             if "_marker" in args and not marker.exists():
                 return result_content({"error": "interrupted", "executed": False})
             close_after = bool(args.get("close"))
@@ -433,6 +447,13 @@ class MCPServer:
                     "no_unique_exact_fallback": "Choose a unique exact label or narrow the region.",
                     "target_not_found": "No line matched the label. detail.closest lists near spellings on this frame.",
                     "frame_too_old": "The screen changed while checks ran. Inspect this fresh frame and replan.",
+                    **TYPING_RECOVERY,
+                    "requires_video_keyboard_or_drag": "Still capture cannot type or drag. Switch this session with "
+                                                       "observe(capture=video), then run only the unfinished steps.",
+                    "source_disagreement": "The image and accessibility tree still disagree after a fresh frame. "
+                                           "Observe again before choosing a target.",
+                    "uncertain_touch_unreconciled": "An earlier input had an uncertain outcome. Observe, check whether "
+                                                    "it took effect, then replan. Never replay it blindly.",
                 }.get(data["error"], data.get("recovery", "Inspect the current frame before replanning."))
             self.last_failure.clear()
             self.last_failure.update(

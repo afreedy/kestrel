@@ -13,7 +13,7 @@ from pymobiledevice3.services.accessibilityaudit import AccessibilityAudit
 from pymobiledevice3.usbmux import list_devices
 
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry, resolve_geometry
-from .keyboard_hid import encode_text, type_reports
+from .keyboard_hid import encode_text, pasteable, type_reports
 from .screen import Screen, probe, region_p90_diff
 from .state import device_lock
 from .still import StillTouch, still_session
@@ -394,8 +394,8 @@ class Bridge:
         if not paste:
             keys = encode_text(text)
             return lambda: type_reports(self.hid, self.keyboard, keys, interval=_KEY_INTERVAL_S)
-        if not text or len(text) > 256 or not text.isprintable():
-            raise ValueError("Expected 1 to 256 printable characters on one line")
+        if not pasteable(text):
+            raise ValueError("Expected 1 to 256 printable characters, or up to 1000 with line breaks")
 
         async def paste_text():
             from . import actions

@@ -665,7 +665,16 @@ def build_snapshot(
                         ax_val = (value or "").strip().casefold()
                         matches_label = (ax_norm in ocr_joined) or (ocr_joined in ax_norm)
                         matches_val = bool(ax_val) and ((ax_val in ocr_joined) or (ocr_joined in ax_val))
-                        if len(ax_norm) >= 3 and len(ocr_letters) >= 3 and not matches_label and not matches_val:
+                        # Empty text fields render their placeholder, which can differ from the AX label.
+                        ax_ph = (placeholder or "").strip().casefold()
+                        matches_ph = bool(ax_ph) and ((ax_ph in ocr_joined) or (ocr_joined in ax_ph))
+                        if (
+                            len(ax_norm) >= 3
+                            and len(ocr_letters) >= 3
+                            and not matches_label
+                            and not matches_val
+                            and not matches_ph
+                        ):
                             disagreement = "ax_vision_text_mismatch"
                             warnings.append(f"disagreement:{ref}")
 

@@ -23,7 +23,7 @@ from typing import Any, Awaitable, Callable, Literal
 from .action_router import ActionRouter
 from .config import needs_review
 from .execution import LoopGuard, ScrollTracker, plan_text_entry
-from .guards import PreconditionGuard, find_matching_controls
+from .guards import DISAGREEMENT_REASONS, PreconditionGuard, find_matching_controls
 from .recovery import RecoveryEngine
 from .route_memory import RouteMemory, compute_screen_key
 from .snapshot import ControlNode
@@ -298,7 +298,7 @@ class GoalExecutor:
                     require_fresh_generation=False,
                 )
                 if guard_dec.status == "refresh_required":
-                    await refresh(False)
+                    await refresh(guard_dec.reason in DISAGREEMENT_REASONS)
                     guard_dec = self.guard.check(
                         world=self.world,
                         target=ctrl,
@@ -493,16 +493,16 @@ class GoalExecutor:
                 reached_end_of_list = False
                 break
 
-            scroll_report_before = scroll_tracker.record_snapshot(snap)
-            if scrolls_taken > 0 and scroll_report_before.end_of_list:
-                reached_end_of_list = True
-                break
+            # Record each page once. The post-scroll check below already recorded this page, and
+            # recording it again would read as a stalled scroll and end the list after page two.
+            if scrolls_taken == 0:
+                scroll_tracker.record_snapshot(snap)
             if scrolls_taken >= max_scrolls:
                 stopped_reason = "max_scrolls_reached"
                 break
 
             # Compute scroll coordinates inside the active scroll container
-            x0, y0, x1, y1 = scroll_report_before.container_bounds
+            x0, y0, x1, y1 = scroll_tracker.select_container(snap)
             cx = int(round((x0 + x1) * 0.5))
             h = max(40.0, y1 - y0)
             if scroll_dir == "up":
@@ -641,7 +641,7 @@ class GoalExecutor:
             require_fresh_generation=False,
         )
         if guard_dec.status == "refresh_required":
-            await refresh(False)
+            await refresh(guard_dec.reason in DISAGREEMENT_REASONS)
             guard_dec = self.guard.check(
                 world=self.world,
                 target=query,
@@ -706,6 +706,17 @@ class GoalExecutor:
                 clipboard_authorized=bool(goal.get("clipboard")),
                 context_label=ctrl.label,
             )
+            if plan.entry_refusal:
+                return {
+                    "op": "goal",
+                    "action": action_kind,
+                    "outcome": "withheld",
+                    "executed": False,
+                    "verified": False,
+                    "error": plan.entry_refusal,
+                    "recoverable": True,
+                    "ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                }
             if plan.consequential_warning and not allow_consequential:
                 return {
                     "op": "goal",

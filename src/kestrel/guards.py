@@ -24,6 +24,10 @@ from .world_model import PerceptionSource, WorldModel
 
 GuardStatus = Literal["ok", "already_satisfied", "withheld", "refresh_required"]
 
+# AX and the video frame disagree about the target. Usually the frame lags a transition AX already
+# reports, so one fresh observation with OCR resolves it. A persisting conflict still withholds.
+DISAGREEMENT_REASONS = frozenset({"source_disagreement", "ax_vision_text_mismatch"})
+
 
 @dataclass(frozen=True)
 class GuardDecision:
@@ -174,9 +178,10 @@ class PreconditionGuard:
             res = resolve_semantic_target(target, snap, registry=registry, geometry=world.geometry)
             if isinstance(res, SemanticMiss):
                 return GuardDecision(
-                    status="withheld",
+                    status="refresh_required" if res.reason in DISAGREEMENT_REASONS else "withheld",
                     reason=res.reason,
                     alternatives=res.alternatives,
+                    refresh_sources=("ax", "video") if res.reason in DISAGREEMENT_REASONS else (),
                 )
             ctrl = res.control  # type: ignore[assignment]
             point = res.point
@@ -199,7 +204,7 @@ class PreconditionGuard:
         )
         if agreement.status == "conflicting":
             return GuardDecision(
-                status="withheld",
+                status="refresh_required" if agreement.reason in DISAGREEMENT_REASONS else "withheld",
                 reason=agreement.reason or "source_conflict",
                 control=ctrl,
                 point=point,
