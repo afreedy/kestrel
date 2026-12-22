@@ -42,6 +42,15 @@ RefreshCallback = Callable[[bool], Awaitable[None]]  # refresh(need_ocr: bool)
 StopCallback = Callable[[], str | None]
 
 
+def _ax_truncated(world: WorldModel) -> bool:
+    snap = world.snapshot
+    observation = world.observation("ax")
+    return bool(
+        (snap and any("truncated" in warning for warning in snap.coverage_warnings))
+        or (observation and observation.coverage == "truncated")
+    )
+
+
 def _logical_dedup_key(ctrl: ControlNode) -> tuple[Any, ...]:
     """Stable key for preventing double-acting on the same control across scroll overlap."""
     ax_tok = ctrl.ax_node.element_data_token if ctrl.ax_node is not None else None
@@ -180,45 +189,61 @@ class GoalExecutor:
             await refresh(False)
             snap = self.world.snapshot
             matches = find_matching_controls(base_sel, snap, geometry=self.world.geometry) if snap else []
-            ver = self.verifier.evaluate(desired, self.world)
-            confirmed = bool(matches) and all(
-                self.verifier.evaluate(desired, self.world, target_control=c).met for c in matches
-            )
-            outcome: OutcomeStatus = "verified" if (disp.executed and not disp.uncertain and confirmed) else (
-                "uncertain" if disp.uncertain else "failed"
-            )
+            # An intent receipt proves dispatch only. No scroll traversal or
+            # independent full-list readback took place, even on a clean screen.
+            truncated = _ax_truncated(self.world)
+            checks = [self.verifier.evaluate(desired, self.world, target_control=c) for c in matches]
+            remaining = sum(not check.met for check in checks)
+            channel = checks[0].channel if checks else "none"
+            coverage = "partial_truncated" if truncated else ("visible_only" if matches else "stopped_early")
+            if disp.uncertain or not disp.executed:
+                reason = "intent_uncertain" if disp.uncertain else "intent_not_executed"
+            elif not matches:
+                reason = "no_matching_controls"
+            elif remaining:
+                reason = "intent_visible_state_unverified"
+            else:
+                reason = "intent_list_coverage_unverified"
+            outcome: OutcomeStatus = "uncertain" if disp.executed or disp.uncertain else "failed"
             return {
                 "op": "set_all",
                 "scope": scope,
                 "outcome": outcome,
                 "executed": disp.executed,
-                "verified": outcome == "verified",
+                "verified": False,
+                "uncertain": outcome == "uncertain",
+                "error": reason,
+                "recoverable": False,
+                "recovery": "Check the full list independently. Do not replay the intent.",
                 "act_channel": "intent",
-                "verify_channel": ver.channel,
+                "verify_channel": channel,
                 "actions": [
                     GoalActionRecord(
                         index=1,
                         op="intent",
                         outcome=outcome,
                         executed=disp.executed,
-                        verified=outcome == "verified",
-                        unverifiable=ver.unverifiable,
+                        verified=False,
+                        unverifiable=True,
                         act_channel="intent",
-                        verify_channel=ver.channel,
-                        confidence=ver.confidence,
+                        verify_channel=channel,
+                        confidence=0.0,
                         target={"scope": scope},
                         latency_ms=disp.latency_ms,
-                        reason=disp.error or ver.reason,
+                        reason=disp.error or reason,
                     ).to_dict()
                 ],
                 "coverage": {
-                    "status": "complete" if outcome == "verified" else "stopped_early",
-                    "reached_end_of_list": outcome == "verified",
-                    "ax_truncated": False,
+                    "status": coverage,
+                    "reached_end_of_list": False,
+                    "ax_truncated": truncated,
                     "encountered_count": len(matches),
-                    "changed_count": 1 if outcome == "verified" else 0,
-                    "already_satisfied_count": 0,
-                    "remaining_matching_visible": 0 if outcome == "verified" else 1,
+                    "changed_count": None,
+                    "already_satisfied_count": None,
+                    "remaining_matching_visible": remaining,
+                    "visible_satisfied_count": len(matches) - remaining,
+                    "scrolls_performed": 0,
+                    "actions_performed": int(disp.executed),
                 },
                 "ms": round((time.monotonic() - t_start) * 1000.0, 1),
             }
@@ -258,11 +283,7 @@ class GoalExecutor:
                 stop_outcome = "withheld" if actions_taken == 0 else "uncertain"
                 break
 
-            if any("truncated" in w for w in snap.coverage_warnings):
-                ax_truncated = True
-            ax_obs = self.world.observation("ax")
-            if ax_obs is not None and ax_obs.coverage == "truncated":
-                ax_truncated = True
+            ax_truncated |= _ax_truncated(self.world)
 
             # Check interruptions / overlays at loop boundary
             agreement = self.world.check_source_agreement(require_fresh_generation=False)
@@ -555,6 +576,7 @@ class GoalExecutor:
 
         # Final honest accounting and coverage classification
         final_snap = self.world.snapshot
+        ax_truncated |= _ax_truncated(self.world)
         visible = find_matching_controls(base_sel, final_snap, geometry=self.world.geometry) if final_snap else []
         remaining_visible = sum(
             not self.verifier.evaluate(desired, self.world, target_control=c).met for c in visible

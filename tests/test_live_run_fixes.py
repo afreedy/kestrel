@@ -209,6 +209,20 @@ class LiveAXCache(unittest.IsolatedAsyncioTestCase):
                 await client._send_request(req, {"point": (1.0, 2.0)} if req == 6 else {"pid": 1})
             self.assertEqual(ex.exception.code, expected)
 
+    async def test_field_refresh_rejects_same_tree_and_prefers_newer_push(self):
+        old = self._tree("subscribed_initial", "Old", time.monotonic_ns())
+        fresh = self._tree("subscribed_full", "Fresh", time.monotonic_ns())
+        mgr, reader = self._manager(fresh)
+        wm = WorldModel()
+        wm.ingest_ax(old, mode="live_subscription")
+        got, _ = await mgr.get_fresh_tree(Mock(), wm, mode="dump", after_ns=old.arrived_ns)
+        self.assertIs(got, fresh)
+        reader.retire.assert_awaited_once()
+        wm.ingest_ax(fresh, mode="live_subscription")
+        got, _ = await mgr.get_fresh_tree(Mock(), wm, mode="dump", after_ns=old.arrived_ns)
+        self.assertIs(got, fresh)
+        reader.read_snapshot.assert_awaited_once()
+
     async def test_initial_subscription_gets_first_chance(self):
         mgr, reader = self._manager(None)
         wm = WorldModel()

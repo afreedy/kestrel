@@ -271,6 +271,50 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         self.sess.ax_reader.revalidate.assert_awaited_once()
         self.assertEqual(self.sess.live_ax.get_fresh_tree.await_count, 2)
 
+    async def test_truncated_transition_recovers_composer_and_types_once(self):
+        old = _node("row", "button", "Inbox", (0, 881, 308, 75))
+        stale = replace(self._tree_with((old,)), truncated=True)
+        self.sess.live_ax.get_fresh_tree = AsyncMock(return_value=(stale, None))
+        await self.sess._build_structured_snapshot(_make_screen())
+        typed = []
+        hint = Line("Message", (81, 902, 155, 920), 1.0)
+        field = _node("composer", "text_field", None, (84, 893, 273, 31))
+
+        def updated(*args, **kw):
+            node = replace(field, value=typed[0]) if typed else field
+            return replace(self._tree_with((node,)), mode="subscribed_full"), None
+
+        async def enter(x, y, text, **kw):
+            typed.append(text)
+            return Result(0.0, 1.0, 2.0, 1, 0.0)
+
+        self.sess.device.video.screen = Mock(side_effect=lambda *a, **kw: _make_screen(() if typed else (hint,)))
+        self.sess.device.focus_and_type_fast = enter
+        self.sess.live_ax.get_fresh_tree = AsyncMock(side_effect=updated)
+        req = self._standalone(dict(op="type", label="Message", region="bottom", text="example"))
+        result = await self.sess.batch(req)
+        self.assertEqual(result.get("routed"), "ax", result)
+        self.assertTrue(result["verified"])
+        self.assertEqual(typed, ["example"])
+        self.sess.ax_reader.revalidate.assert_awaited_once()
+        first = self.sess.live_ax.get_fresh_tree.await_args_list[0].kwargs
+        self.assertEqual(first["mode"], "dump")
+        self.assertEqual(first["after_ns"], stale.arrived_ns)
+
+    async def test_refresh_is_bounded_and_app_change_stops_input(self):
+        self.nodes = (_node("a", "button", "Inbox", (10, 120, 90, 40)),)
+        await self.sess._build_structured_snapshot(_make_screen())
+        self.sess.device.video.screen = Mock(return_value=_make_screen((Line("Reply", (92, 108, 147, 130), 1.0),)))
+        action = dict(op="type", label="Reply", text="example")
+        _, note = await self.sess._auto_route(action)
+        self.assertEqual(note, "ocr:vision_only")
+        self.assertEqual(self.sess.live_ax.get_fresh_tree.await_count, 2)
+        other = replace(self._tree(), apps=(AXAppInfo(pid=2, bundle_id="other"),))
+        self.sess.live_ax.get_fresh_tree = AsyncMock(return_value=(other, None))
+        result = await self.sess.run(action)
+        self.assertEqual(result.get("error"), "source_disagreement")
+        self.sess.device.focus_and_type_fast.assert_not_awaited()
+
     async def test_hint_disappearing_before_input_withholds(self):
         self.nodes = (_node("f", "text_field", None, (80, 100, 300, 40)),)
         frames = iter([_make_screen((Line("Reply", (92, 108, 147, 130), 1.0),))])

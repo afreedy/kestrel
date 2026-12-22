@@ -179,15 +179,25 @@ def _has_ax_controls(snapshot):
     )
 
 
-def _field_for_hint(snapshot, screen, label, region):
-    """Bind one exact visible hint to one empty, unlabeled editable control."""
+_EDITABLE_ROLES = ("text_field", "text_area", "search_field", "secure_text_field")
+
+
+def _unique_hint(screen, label, region):
     lines = [line for line in getattr(screen, "lines", ())
              if line.text.strip().casefold() == label.strip().casefold()
              and (region is None or line.inside(region))]
     if len(lines) != 1 or (lines[0].confidence is not None and lines[0].confidence < 0.8):
         return None
-    hits = [c for c in snapshot.controls if c.visible_bounds and lines[0].inside(c.visible_bounds)
-            and c.role in ("text_field", "text_area", "search_field", "secure_text_field")]
+    return lines[0]
+
+
+def _field_for_hint(snapshot, screen, label, region):
+    """Bind one exact visible hint to one empty, unlabeled editable control."""
+    hint = _unique_hint(screen, label, region)
+    if hint is None:
+        return None
+    hits = [c for c in snapshot.controls if c.visible_bounds and hint.inside(c.visible_bounds)
+            and c.role in _EDITABLE_ROLES]
     if len(hits) != 1:
         return None
     field = hits[0]
@@ -852,7 +862,9 @@ class Session:
         )
         return snap
 
-    async def _build_structured_snapshot(self, screen, *, ax_hint=None, view="elements", transport="unknown"):
+    async def _build_structured_snapshot(
+        self, screen, *, ax_hint=None, view="elements", transport="unknown", after_ns=None,
+    ):
         decision = self.fast_path.decide(
             op="observe",
             view=view,
@@ -869,6 +881,7 @@ class Session:
                 self.world,
                 transport=transport,
                 geometry=self.geometry,
+                after_ns=after_ns,
                 mode=mode,
             )
         snap = build_snapshot(
@@ -1013,21 +1026,40 @@ class Session:
             routed.update(ref=ctrl.ref, _auto_routed=True, _tap_point=point, _frame_guard=True)
             return routed, "ax"
         region = parse_region(a.get("region"), geometry=geom)
-        res = resolve_semantic_target(
-            SemanticQuery(exact_label=label, region=region),
-            snap,
-            registry=self.refs,
-            geometry=geom,
-            live_tap=a["op"] == "tap", match_row_title=a["op"] == "tap",
-        )
-        if isinstance(res, SemanticMiss) and res.reason == "target_not_found" and a["op"] == "type":
-            # A field's visible hint may exist only in the pixels. Resolve it to
-            # a real AX field, retaining ref validation and the normal input guards.
+        query = SemanticQuery(exact_label=label, region=region)
+        for attempt in range(2):
+            res = resolve_semantic_target(
+                query, snap, registry=self.refs, geometry=geom,
+                live_tap=a["op"] == "tap", match_row_title=a["op"] == "tap",
+            )
+            if a["op"] != "type":
+                break
+            if isinstance(res, SemanticMiss):
+                if res.reason != "target_not_found":
+                    break
+            elif res.control.source in ("ax", "fused") and res.control.role in _EDITABLE_ROLES:
+                break
+
+            # A chat or feed can have a large, truncated explicit tree. Its
+            # visible composer may exist only in the subscription's compact tree.
             field = _field_for_hint(snap, self.world.latest_screen, label, region)
             if field is not None:
                 routed = {k: v for k, v in a.items() if k not in ("label", "frame", "_menu_label", "_anticipated")}
                 routed.update(ref=field.ref, _auto_routed=True, _visual_hint=label)
                 return routed, "ax"
+            if attempt or self.stop_reason():
+                break
+            screen = await asyncio.to_thread(b.video.screen)
+            if _unique_hint(screen, label, region) is None:
+                break
+            prior_bundle = snap.app.get("bundle_id")
+            snap, ax_error = await self._build_structured_snapshot(
+                screen, ax_hint="dump", after_ns=snap.timestamps.get("ax_arrived_ns") or 0,
+            )
+            if ax_error or not _has_ax_controls(snap):
+                return a, "ocr:ax_unavailable" if ax_error else "ocr:no_ax_controls"
+            if prior_bundle and snap.app.get("bundle_id") != prior_bundle:
+                return a, "ocr:source_disagreement"
         if isinstance(res, SemanticMiss):
             return a, f"ocr:{res.reason}"
         ctrl = res.control
@@ -1035,6 +1067,8 @@ class Session:
             return a, "ocr:vision_only"
         if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
             return a, "ocr:review_label"
+        if a["op"] == "type" and ctrl.role not in _EDITABLE_ROLES:
+            return a, "ocr:not_editable"
         if a["op"] == "type" and ctrl.value and not ctrl.value_matches_placeholder:
             # The OCR path types at the cursor. The semantic path refuses to replace text.
             return a, "ocr:field_has_value"

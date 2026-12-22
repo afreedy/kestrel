@@ -8,7 +8,9 @@ Kestrel can route ordinary label taps, label typing and coordinate taps through 
 
 For ordinary taps, accessibility identifies the control. A label tap can match a unique first line of a multiline accessibility label. OCR may read a different string, especially when a row includes a preview and timestamp. Kestrel can resolve that conflict with a fresh accessibility identity and hit test. Sensitive fields, review actions and unresolved conflicts keep their safeguards.
 
-If a field has no accessibility label, the router can match a unique visible hint inside an empty editable field. It rechecks the hint and the accessibility target before typing. An empty observation no longer disables accessibility for the rest of the app session.
+If a field has no accessibility label, the router can match a unique visible hint inside an empty editable field. It rechecks the hint and the accessibility target before typing. An empty observation no longer disables accessibility for the rest of the app session. When a visible hint has no editable target, Kestrel checks once for a newer accessibility snapshot before falling back. This refresh never repeats input.
+
+A registered Intent has only a visible readback after dispatch. Its `set_all` receipt reports `visible_only` or `partial_truncated` when rows are visible. Whole-list verification stays false and counts that require before-and-after evidence are null. Inspect remaining rows independently without replaying the Intent.
 
 For capture diagnostics, inspect `live_ax.last_decision` on an elements observation. `subscription` used a fresh push. `dump_after:no_ax_hit` means the initial point missed and the reader tried a separate tree dump. Check the returned sources to see whether it succeeded.
 

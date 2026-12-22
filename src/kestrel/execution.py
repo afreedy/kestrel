@@ -1108,6 +1108,7 @@ class LiveAXManager:
         geometry: ScreenGeometry = DEFAULT_GEOMETRY,
         mode: Literal["snapshot", "dump"] = "snapshot",
         timeout_s: float | None = None,
+        after_ns: int | None = None,
     ) -> tuple[AXTreeSnapshot | None, str | None]:
         """Return a fresh live-subscribed AX tree if current, else fall back to bounded polling."""
         # Let the subscription connect before opening a competing AX channel.
@@ -1123,11 +1124,18 @@ class LiveAXManager:
             except TimeoutError:
                 pass
             refusal = self._cache_refusal(world)
+        if after_ns is not None and refusal is None:
+            if world.latest_ax.arrived_ns <= after_ns or world.latest_ax.truncated:
+                refusal = "incomplete_field_snapshot"
         if refusal is None:
             self.served_from_subscription += 1
             self.last_decision = "subscription"
             return world.latest_ax, None
 
+        if mode == "dump":
+            # A channel used for a previous poll may have consumed its initial
+            # visible-controls dump. Reconnect to request a new one.
+            await self.reader.retire()
         self.polled += 1
         self.last_decision = f"poll:{refusal}"
         tree, err = await self.reader.read_snapshot(

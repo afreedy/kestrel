@@ -762,39 +762,65 @@ class TestP1GoalExecutorAndP2P3Features(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["stopped_reason"], "ambiguous_target")
         self.assertEqual(len(dev.taps), 0)
 
-    async def test_intent_driver_bypasses_ui_when_registered(self):
-        dev = _FakeAlarmDevice()
-        wm = WorldModel()
-        vr = VerifyRouter()
+    async def _intent_run(self, *, truncated=False, clear_visible=True, absent=False, ax_truncated=False):
+        dev = _FakeAlarmDevice(truncated=truncated)
+        wm, vr = WorldModel(), VerifyRouter()
         router = ActionRouter(device=dev)
         called = []
 
-        async def _disable_all_alarms_intent(payload):
+        async def handler(payload):
             called.append(payload["scope"])
-            for page in dev.pages:
-                for row in page:
+            if clear_visible:
+                for row in dev.pages[0]:
                     row[2] = False
             return {"intent_ok": True}
 
-        router.register_intent("Clock.Alarms", _disable_all_alarms_intent)
+        router.register_intent("Clock.Alarms", handler)
         ex = GoalExecutor(world=wm, guard=PreconditionGuard(vr), router=router, verifier=vr, recovery=RecoveryEngine(vr))
 
-        async def _refresh(_need_ocr: bool):
+        async def refresh(_need_ocr):
             wm.ingest_snapshot(dev.current_snapshot(1, wm.input_generation), screen=_make_screen())
+            if ax_truncated:
+                wm.ingest_ax(AXTreeSnapshot(
+                    mode="explicit_snapshot", generation=1, input_generation=wm.input_generation,
+                    requested_ns=1, arrived_ns=time.monotonic_ns(), latency_ms=1.0, apps=(), root_keys=(),
+                    nodes=(_ax_node("a", role="switch"),), truncated=True,
+                ), rebuild_snapshot=False)
 
         res = await ex.execute_set_all(
-            {
-                "op": "set_all",
-                "scope": "Clock.Alarms",
-                "target": {"role": "switch", "checked": True},
-                "desired": {"checked": False},
-            },
-            refresh=_refresh,
+            dict(op="set_all", scope="Clock.Alarms", target={"role": "checkbox" if absent else "switch",
+                 "checked": True}, desired={"checked": False}), refresh=refresh,
         )
-        self.assertEqual(res["outcome"], "verified")
-        self.assertEqual(res["act_channel"], "intent")
+        self.assertTrue(any(row[2] for row in dev.pages[1]))
         self.assertEqual(called, ["Clock.Alarms"])
-        self.assertEqual(len(dev.taps), 0)
+        self.assertEqual((len(dev.taps), dev.swipes), (0, 0))
+        self.assertEqual(res["act_channel"], "intent")
+        self.assertEqual(res["outcome"], "uncertain")
+        self.assertFalse(res["verified"])
+        self.assertFalse(res["actions"][0]["verified"])
+        self.assertFalse(res["coverage"]["reached_end_of_list"])
+        self.assertIsNone(res["coverage"]["changed_count"])
+        return res
+
+    async def test_intent_visible_success_cannot_prove_offscreen_rows(self):
+        result = await self._intent_run()
+        self.assertEqual(result["coverage"]["status"], "visible_only")
+        self.assertEqual(result["coverage"]["visible_satisfied_count"], 3)
+        self.assertEqual(result["coverage"]["remaining_matching_visible"], 0)
+
+    async def test_intent_preserves_both_truncation_sources(self):
+        for source in ("truncated", "ax_truncated"):
+            with self.subTest(source=source):
+                result = await self._intent_run(**{source: True})
+                self.assertEqual(result["coverage"]["status"], "partial_truncated")
+                self.assertTrue(result["coverage"]["ax_truncated"])
+
+    async def test_intent_counts_remaining_and_handles_no_matches(self):
+        result = await self._intent_run(clear_visible=False)
+        self.assertEqual(result["coverage"]["remaining_matching_visible"], 2)
+        missing = await self._intent_run(absent=True)
+        self.assertEqual(missing["error"], "no_matching_controls")
+        self.assertEqual(missing["coverage"]["status"], "stopped_early")
 
     async def test_p2_live_ax_subscription_and_in_session_capture_switch(self):
         # LiveAXManager serves fresh subscribed tree without polling, then falls back after input
