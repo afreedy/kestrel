@@ -112,7 +112,7 @@ def _cmd_runner(args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(_args: argparse.Namespace) -> int:
-    mcp_main(approvals=_args.approvals or "mac")
+    mcp_main(approvals=_args.approvals or "none")
     return 0
 
 
@@ -163,7 +163,7 @@ def _cmd_stream(args: argparse.Namespace) -> int:
 def _approval_options(parser):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--approvals", choices=APPROVAL_MODES,
-                       help="mac (default), client forms or none (full access).")
+                       help="none (default, no prompts), mac dialogs or client forms.")
     group.add_argument("--full-access", dest="approvals", action="store_const", const="none",
                        help="Disable all Kestrel prompts, including clipboard, sends, purchases and deletions.")
 

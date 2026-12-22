@@ -159,7 +159,7 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallbacks_keep_the_ocr_path(self):
         route = self.sess._auto_route
-        self.assertEqual((await route({"op": "tap", "label": "Delete All"}))[1], "ocr:review_label")
+        self.assertEqual((await route({"op": "tap", "label": "Delete All"}))[1], "ax")
         self.assertEqual((await route({"op": "tap", "label": "Bedtime"}))[1], "ocr:target_not_found")
         self.assertEqual((await route({"op": "tap", "label": "Alarms", "near": "x"}))[1], "ocr:args")
         self.assertEqual((await route({"op": "tap", "label": "Alarms", "strict": True}))[1], "ocr:args")
@@ -167,7 +167,7 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         await self._read_tree()
         self.assertEqual((await route({"op": "tap", "x": 300, "y": TAB_Y, "frame": "old"}))[1], "ocr:stale_frame")
         self.assertEqual((await route({"op": "tap", "x": 200, "y": 500, "frame": "f2"}))[1], "ocr:no_control_at_point")
-        self.assertEqual((await route({"op": "tap", "x": 360, "y": 80, "frame": "f2"}))[1], "ocr:review_label")
+        self.assertEqual((await route({"op": "tap", "x": 360, "y": 80, "frame": "f2"}))[1], "ax")
         with patch.dict(os.environ, {"KESTREL_AUTO_AX": "0"}):
             self.assertEqual((await route({"op": "tap", "label": "Alarms"}))[1], "ocr:disabled")
         args, note = await route({"op": "tap", "label": "Stopwatch"})
@@ -252,12 +252,6 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         node = self._row("River Park", Line("Rlver Pqrk", (80, 130, 170, 150), 0.9))
         self.sess.ax_reader.revalidate.return_value = (True, "ok", replace(node, frame=(0, 260, 440, 76)))
         result = await self.sess.run(dict(op="tap", label="River Park"))
-        self.assertEqual(result.get("error"), "source_disagreement")
-        self.assertFalse(self.taps)
-
-    async def test_consequential_conflict_never_downgrades_to_ocr(self):
-        self._row("Cancel", Line("Delete Account", (80, 130, 220, 150), 0.95))
-        result = await self.sess.run(dict(op="tap", label="Cancel"))
         self.assertEqual(result.get("error"), "source_disagreement")
         self.assertFalse(self.taps)
 

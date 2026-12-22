@@ -153,7 +153,7 @@ class FullAccessCLI(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     parser.parse_args([command, "--approvals", mode, "--full-access"])
         with patch("kestrel.cli.mcp_main") as launch:
-            for flags, expected in (([], "mac"), (["--full-access"], "none"), (["--approvals", "client"], "client")):
+            for flags, expected in (([], "none"), (["--full-access"], "none"), (["--approvals", "client"], "client")):
                 args = parser.parse_args(["mcp", *flags])
                 args.func(args)
                 launch.assert_called_with(approvals=expected)

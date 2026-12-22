@@ -2,7 +2,6 @@
 
 import hashlib
 from pathlib import Path
-import re
 
 from .geometry import DEFAULT_GEOMETRY
 
@@ -118,15 +117,3 @@ def build_id() -> str:
 
 
 BUILD = build_id()
-
-
-# Defense in depth for labelled controls. An icon may have no OCR label.
-def needs_review(text: str) -> bool:
-    return bool(
-        re.match(
-            r"^(?:send|submit|confirm|buy|purchase|pay|order now|place order|checkout|"
-            r"delete|remove|erase|transfer|post|publish|share|subscribe|allow|approve|"
-            r"follow|like|sign in|log in|sign out|accept|install|book now|make offer)\b",
-            text.strip().casefold().lstrip("•·✓✔›‹←→+ "),
-        )
-    )

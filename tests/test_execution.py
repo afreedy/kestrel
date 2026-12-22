@@ -118,10 +118,9 @@ class TestExecutionPhase1B(unittest.TestCase):
         self.assertFalse(plan.needs_focus_tap)
         self.assertTrue(plan.needs_select_all_clear)
         self.assertTrue(plan.use_paste)
-        self.assertFalse(plan.consequential_warning)
 
         sub_plan = plan_text_entry(text="go", mode="submit", control=field, keyboard_visible=True)
-        self.assertTrue(sub_plan.consequential_warning)
+        self.assertTrue(sub_plan.submit_return)
 
         # Partial input never marked retry_safe!
         partial = verify_text_entry_result(plan, "hello")
@@ -166,10 +165,10 @@ class TestExecutionPhase1B(unittest.TestCase):
             {"op": "tap", "label": "4"},
             {"op": "tap", "label": "5"},
             {"op": "type", "label": "Message", "text": "hi"},
-            {"op": "tap", "label": "Send"},
+            {"op": "tap", "label": "Send", "strict": True},
         ]
         groups = partition_safe_tap_groups(steps, max_group_size=4, is_stable_keypad=True)
-        # First 4 grouped, 5th separate, type separate, Send strictly isolated!
+        # First 4 grouped, 5th separate, type separate, the strict tap isolated.
         self.assertEqual(len(groups[0].steps), 4)
         self.assertTrue(groups[0].grouped)
         self.assertEqual(groups[-1].split_reason, "consequential_isolated")

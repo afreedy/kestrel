@@ -55,7 +55,7 @@ Choose **Codex**, **Claude Code**, **Cursor** or **manual**. Setup shows the com
 
 ```bash
 source .venv/bin/activate
-kestrel setup --dry-run --client codex --approvals mac
+kestrel setup --dry-run --client codex
 ```
 
 Run `kestrel setup` to resume. See [client setup and permissions](docs/CLIENTS.md) for examples, troubleshooting and removal. For manual setup, use the absolute executable path from `command -v kestrel` in your activated environment.
@@ -150,21 +150,13 @@ Kestrel queries live display metadata (`DeviceInfoService`) and refuses input on
 
 ## Approvals
 
-By default, Kestrel asks on your Mac. Choose client forms during setup only if you trust your MCP client and its automation to answer on your behalf. Kestrel checks the capabilities of the current connection. A client without form support gets the Mac dialog instead.
+Kestrel runs without prompts by default, including sends, purchases, deletions and clipboard access. A wrong tap can message the wrong person, delete data or spend money, and Kestrel will not stop first. Your client's own permissions and iPhone authentication still apply.
 
-For a dedicated, trusted client, `kestrel mcp --full-access` removes all Kestrel prompts, including clipboard access, sends, purchases and deletions. This persists whenever the client starts the server with that flag. Client permissions and iPhone authentication still apply. [Switch modes and diagnose prompts](docs/CLIENTS.md#approval-modes).
-
-| Request | Default Mac mode |
-| --- | --- |
-| Observe, launch or scroll | Your client controls tool access. |
-| Type with paste | One clipboard prompt covers the proposed fields in this call. |
-| Read copied text | A separate prompt asks before sharing the iPhone clipboard. |
-| Commit a reviewed action | Check the target on your phone and approve once. |
-| Authentication | Take over on your phone. |
+To have Kestrel ask before those actions, start it with `--approvals mac` (Mac dialog) or `--approvals client` (client forms). [Switch modes and diagnose prompts](docs/CLIENTS.md#approval-modes).
 
 ## Safety model
 
-- A client permission to run the tool does not approve a consequential action. Kestrel checks each classified action separately. Declining, cancelling or leaving a form unanswered for 45 seconds blocks that request. Desktop engine hosts use `approval.decide`.
+- In `mac` and `client` modes, declining, cancelling or leaving a form unanswered for 45 seconds blocks that request. Desktop engine hosts use `approval.decide`.
 - MCP clients can cancel an active request with `notifications/cancelled`. Use the `stop` operation to interrupt all pending work. A dispatched input can still finish. Observe the result before deciding what to do next.
 - **Local processing.** Engine capture frames stay in memory, preview sockets are `0600` local UNIX domain sockets, and there is no telemetry or persistent background daemon.
 

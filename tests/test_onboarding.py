@@ -35,12 +35,12 @@ class AgentSetup(unittest.TestCase):
                 code, data = self.run_setup()
                 self.assertEqual(code, 0)
                 self.assertEqual(data["next_call"], {"op": "setup"})
-                self.assertEqual(data["approvals"], "mac")
+                self.assertEqual(data["approvals"], "none")
                 self.assertEqual(json.loads(self.path.read_text())["mcpServers"]["kestrel"], data["server"])
             doctor.assert_awaited_with(offline=True)
             self.args.approvals = "client"
             self.assertEqual(self.run_setup()[0], 1)
-            self.assertEqual(json.loads(self.path.read_text())["mcpServers"]["kestrel"]["args"][-1], "mac")
+            self.assertEqual(json.loads(self.path.read_text())["mcpServers"]["kestrel"]["args"][-1], "none")
 
     def test_agent_preview_and_failures_never_register(self):
         with patch("kestrel.setup.run_doctor") as doctor:
@@ -48,9 +48,6 @@ class AgentSetup(unittest.TestCase):
             self.assertEqual(self.run_setup()[1]["status"], "preview")
             doctor.assert_not_awaited()
             self.args.dry_run = False
-            self.args.approvals = "none"
-            self.assertEqual(self.run_setup()[0], 1)
-            self.args.approvals = None
             doctor.return_value = {"ok": False, "checks": [{"name": "runtime", "status": "fail"}]}
             self.assertEqual(self.run_setup()[1]["checks"], ["runtime"])
             self.assertFalse(self.path.exists())

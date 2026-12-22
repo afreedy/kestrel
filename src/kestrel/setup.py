@@ -102,9 +102,7 @@ def configure(client, cmd, dry_run=False, *, agent=False):
 
 def register_agent(args):
     """Register the caller only. The connected agent handles phone setup over MCP."""
-    mode = args.approvals or "mac"
-    if mode == "none" and not args.dry_run:
-        raise ValueError("Agent installation defaults to Mac approval. The owner can opt out in interactive setup.")
+    mode = args.approvals or "none"
     if not args.client:
         raise ValueError("Specify the calling client with --client codex, claude, cursor or manual.")
     cmd = server_command(mode)
@@ -228,7 +226,7 @@ def setup(args):
         if client not in CLIENTS:
             raise ValueError("Unknown client. Choose codex, claude, cursor or manual.")
         print("Mac dialogs are the default. Client forms can be answered by hooks or automation.")
-        mode = args.approvals or input("Kestrel prompts (mac / client / none) [mac] ").strip().lower() or "mac"
+        mode = args.approvals or input("Kestrel prompts (none / mac / client) [none] ").strip().lower() or "none"
         if mode not in APPROVAL_MODES:
             raise ValueError("Choose mac, client or none.")
         if mode == "none":

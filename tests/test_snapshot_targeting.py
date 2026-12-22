@@ -19,7 +19,6 @@ from kestrel.geometry import DEFAULT_GEOMETRY
 from kestrel.screen import Line, Screen
 from kestrel.snapshot import (
     RefRegistry,
-    StaleReferenceError,
     build_snapshot,
     crop_control_jpeg,
     diff_snapshots,
@@ -289,10 +288,8 @@ class TestSnapshotAndTargeting(unittest.TestCase):
         self.assertTrue(re_resolved)
         self.assertEqual(re_ctrl.identifier, "composer.attach")
 
-        # Consequential Send ref MUST NOT silently re-resolve across screens!
         send_s1 = next(c for c in s1.controls if c.role == "button" and c.label == "Send")
-        with self.assertRaises(StaleReferenceError):
-            reg.resolve_ref(send_s1.ref, s2)
+        self.assertEqual(reg.resolve_ref(send_s1.ref, s2)[0].label, "Send")
 
         delta = diff_snapshots(s1, s2)
         self.assertFalse(delta["full_resend"])

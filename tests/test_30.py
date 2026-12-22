@@ -159,23 +159,13 @@ class Normalize(unittest.TestCase):
         out, notes = self.fix(dict(op="tap", x=116, y=213, frame="f", wait_ms=3000))
         self.assertNotIn("wait_ms", out)
         out, _ = self.fix(dict(op="control", action="back", guard="Make Offer", frame="f"))
-        self.assertEqual((out["x"], out["y"], out["strict"]), (1, 475, True))
+        self.assertEqual((out["x"], out["y"]), (1, 475))
+        self.assertNotIn("strict", out)
         out, _ = self.fix(dict(op="swipe", direction="left", x=220, y=250))
         self.assertEqual((out["to_x"], out["to_y"]), (0, 250))
         out, _ = self.fix(dict(op="inspect", codes=True, context_box=[143, 84, 305, 263]))
         self.assertEqual((out["x"], out["to_y"]), (143, 263))
         self.assertTrue(notes)
-
-    def test_never_adds_authority(self):
-        import kestrel.mcp_server as mcp
-        for bad in [
-            dict(op="control", action="back", guard="Home"),  # still needs a frame
-            dict(op="tap", label="Send", wait_ms=500),  # consequential label still needs strict
-            dict(op="batch", steps=[dict(op="observe"), dict(op="tap", x=1, y=2, wait_ms=9)]),
-        ]:
-            with self.assertRaises(ValueError):
-                mcp.validate(mcp.normalize(bad, []))
-
 
 class LockFirst(unittest.IsolatedAsyncioTestCase):
     async def test_locked_phone_refused_before_video(self):
@@ -233,13 +223,11 @@ class ChineseText(unittest.IsolatedAsyncioTestCase):
 
 
 class SystemScreens(unittest.IsolatedAsyncioTestCase):
-    def test_gestures_validate_with_frame_and_guard_only(self):
+    def test_gestures_validate_without_frame_or_guard(self):
         import kestrel.mcp_server as mcp
         for action in ("control_center", "notifications", "app_switcher", "spotlight"):
-            a = mcp.normalize(dict(op="control", action=action, frame="f", guard="Home"), [])
-            mcp.validate(a)
-            with self.assertRaises(ValueError):
-                mcp.validate(mcp.normalize(dict(op="control", action=action, guard="Home"), []))
+            mcp.validate(mcp.normalize(dict(op="control", action=action, frame="f", guard="Home"), []))
+            mcp.validate(mcp.normalize(dict(op="control", action=action), []))
 
     async def test_swipe_lifts_finger_at_the_end(self):
         b = Mock(hid=AsyncMock(), surface=1)

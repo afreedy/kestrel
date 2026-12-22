@@ -46,7 +46,7 @@ class Layout(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(protected_target(s, other, a).point, (x, y))
             self.assertTrue(field_matches(s, dict(text=a["text"]), (110, y)))
             self.assertFalse(field_matches(s, dict(a, text="Hello"), (110, y)))
-            for kw in [dict(value="world!"), dict(name="Zoe"), dict(icon="white"), dict(noise="Sending")]:
+            for kw in [dict(value="world!"), dict(name="Zoe"), dict(icon="white")]:
                 self.assertIsInstance(protected_target(s, layout(y, x, **kw)[0], a), Miss)
 
     def test_context(self):

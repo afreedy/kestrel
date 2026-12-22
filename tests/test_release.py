@@ -47,7 +47,6 @@ class Check(unittest.TestCase):
         for a in [
             dict(op="control", action="paste"),
             dict(op="control", action="search"),
-            dict(op="tap", label="Send"),
             dict(op="swipe", direction="up", count=9),
             dict(op="inspect", x=15),
             dict(op="observe", save="x"),
@@ -104,26 +103,18 @@ class MockBridge(unittest.IsolatedAsyncioTestCase):
         data = await self.type_field(page("Used iPad Pro"))
         self.assertFalse(data["verified"])
 
-    async def test_search_requires_context(self):
+    async def test_search_key_needs_no_prior_context(self):
         self.s.previous = page("Notes")
         self.device.video.screen.return_value = self.s.previous
         data = await self.type_field(page("iPad"), label="Notes")
         self.assertTrue(data["verified"])
         self.assertNotIn("search_ready", data)
-        denied = await self.s.run(
-            dict(
-                op="control",
-                action="search",
-                guard="iPad",
-                strict=True,
-                frame=data["frame"],
-                x=100,
-                y=80,
-                expect="Results",
-            )
+        self.device.prepare_keyboard = AsyncMock()
+        self.device._act = AsyncMock(return_value=Result(1, 2, 3, 4))
+        await self.s.run(
+            dict(op="control", action="search", guard="iPad", frame=data["frame"], x=100, y=80)
         )
-        self.assertEqual(denied["error"], "search_context_required")
-        self.device._act.assert_not_called()
+        self.device._act.assert_awaited_once()
 
     async def test_search_scoped(self):
         data = await self.type_field(page("iPad"))
@@ -310,7 +301,8 @@ class Evidence(unittest.TestCase):
     def test_interruption(self):
         for text in ["Enter passcode", "DownloadING...", "Discard draft", "Incoming call", "Allow once"]:
             self.assertTrue(workflow.visible_state(page(text)))
-        self.assertFalse(guard_for(None, dict(op="swipe", direction="up"))(page("Discard draft")))
+        self.assertTrue(guard_for(None, dict(op="swipe", direction="up"))(page("Discard draft")))
+        self.assertFalse(guard_for(None, dict(op="swipe", direction="up"))(page("Enter passcode")))
 
 
 class LocalVision(unittest.TestCase):

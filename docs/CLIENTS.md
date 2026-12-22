@@ -13,25 +13,23 @@ Use a local client that can launch a process on the paired Mac. Restart it after
 
 ## Approval modes
 
-Choose a mode during setup. For an existing installation, update the server arguments in your client settings and restart the server. The default is `["mcp", "--approvals", "mac"]`.
+Choose a mode during setup. For an existing installation, update the server arguments in your client settings and restart the server. The default is `["mcp", "--approvals", "none"]`.
 
 | Mode | Who decides |
 | --- | --- |
+| `none` (default) | Nothing asks. Messages, purchases, deletions and clipboard access run directly. |
 | `mac` | You review the Mac dialog. |
 | `client` | Your MCP client handles a form, with Mac fallback if forms are unavailable. |
-| `none` | Kestrel grants each action automatically, including messages, purchases, deletions and clipboard access. |
 
-### Full access
+### No prompts
 
-Run `kestrel mcp --full-access` or set the server arguments to `["mcp", "--full-access"]` for a trusted client. To save this choice during registration, use `kestrel setup --full-access`. Setup writes the equivalent `--approvals none`. Check that `op=help` reports `approval_route` as `none`.
-
-Kestrel will skip every approval dialog, even for clipboard access, sends, purchases and deletions. This applies to **every task and session** using that configuration. Restore `mac` and restart to turn prompts back on. The client may still require its own confirmations. Full access in the client never changes Kestrel’s startup mode.
+This is the default. Kestrel skips every approval dialog, including clipboard access, sends, purchases and deletions, in every task and session using that configuration. `--full-access` is the same thing spelled out. Set `--approvals mac` and restart to get prompts. The client may still require its own confirmations. Full access in the client never changes Kestrel’s startup mode.
 
 Call `kestrel` with `{"op":"help"}` on the same connection to check `approvals` (configured mode), `approval_route` (actual handler) and `last_form_result`. An unchecked box, malformed answer, client error, decline, cancellation or timeout blocks the action. No form content is stored in this diagnostic.
 
 ## Who can approve?
 
-The server defaults to `kestrel mcp --approvals mac`. The Mac dialog shows the request and any supplied target or draft. Check the actual phone before deciding. A label supplied by an agent can be inaccurate. The dialog defaults to denial.
+With `kestrel mcp --approvals mac`, the Mac dialog shows the request and any supplied target or draft. Check the actual phone before deciding. A label supplied by an agent can be inaccurate. The dialog defaults to denial.
 
 To let a trusted client collect decisions, choose client forms in setup or change the server arguments to `["mcp", "--approvals", "client"]`. [Claude Code hooks](https://code.claude.com/docs/en/hooks#elicitation) can answer automatically. Review any hooks before opting in. Never enable automated approval for untrusted tasks.
 

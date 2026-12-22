@@ -182,69 +182,19 @@ def header_anchor(screen, a):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def header_pixels_stable(previous, current, a):
-    """Pure pixel stability check on the header region (no OCR required).
-
-    Allows up to 4% of pixels to shift (matching the Send button tolerance) so translucent
-    iOS navbars over animated stickers or scrolling chats do not false-fail while chat
-    switches and overlay alerts still fail closed.
-    """
-    box = a.get("context_box")
-    if not box or not previous or not current:
-        return False
-    geom = resolve_geometry(current)
-    if box[3] > geom.height // 4 or previous.image.size != current.image.size:
-        return False
-    # Include the entire header even if the supplied box covers just a subtitle.
-    region = (0, geom.status_bar_height, geom.width, max(box[3], geom.height // 7))
-    old, new = (s.image.crop(region).convert("RGB") for s in (previous, current))
-    diff = ImageChops.difference(old, new)
-    limit = max(8, int(old.width * old.height * 0.04))
-    return all(sum(channel.histogram()[48:]) <= limit for channel in diff.split())
-
-
 def stable_header(previous, current, a):
-    """Only scope approval to a named, visually stable conversation header."""
+    """The named conversation header reads the same, in the same place, on both frames."""
     box = a.get("context_box")
     if not box or not previous or not current:
         return False
     geom = resolve_geometry(current)
     if box[3] > geom.height // 4 or previous.image.size != current.image.size:
         return False
-    for screen in (previous, current):
-        line = header_anchor(screen, a)
-        if not line or line.confidence is None or line.confidence < 0.7:
-            return False
-        if line.center[1] < geom.status_bar_height:
-            return False
-    return header_pixels_stable(previous, current, a)
-
-
-def composer_send(screen, point):
-    """Recognize a trailing Send label or contrasting icon beside a visible draft."""
-    x, y = map(round, point)
-    geom = resolve_geometry(screen)
-    if x < geom.width - 80 or y < geom.height * 0.5:
+    anchors = [header_anchor(screen, a) for screen in (previous, current)]
+    if any(not l or l.confidence is None or l.confidence < 0.7 or l.center[1] < geom.status_bar_height
+           for l in anchors):
         return False
-    rows = [line for line in screen.lines if abs(line.center[1] - y) <= 20]
-    if not any(line.box[2] <= x - 12 and line.text.strip() for line in rows):
-        return False
-    if any(line.text.strip().casefold() == "send" and line.box[0] - 8 <= x <= line.box[2] + 8
-           for line in rows):
-        return True
-    if not geom.contains_point(x, y, margin=16) or screen.frame is None:
-        return False
-    # The icon sits on a solid button. Sample both sides outside the arrow.
-    patch = screen.image.crop((x - 16, y - 26, x + 16, y + 26)).convert("RGB")
-    left, right = (patch.getpixel((i, 26)) for i in (1, 30))
-    if any(abs(a - b) > 40 for a, b in zip(left, right)):
-        return False
-    for row in (1, 50):
-        outside = patch.getpixel((16, row))
-        if max(abs(a - b) for a, b in zip(left, outside)) < 48:
-            return False
-    low, high = patch.crop((6, 18, 26, 34)).convert("L").getextrema()
-    return high - low >= 80
+    return all(abs(u - v) <= 3 for u, v in zip(anchors[0].center, anchors[1].center))
 
 
 def protected_target(previous, current, a):
@@ -255,12 +205,10 @@ def protected_target(previous, current, a):
     box = a["field_box"]
     if previous is None or overlaps(button, box) or not geom.contains_point(x, y, margin=16):
         return Miss("invalid_control_region")
-    if header_scope(previous, a) and not stable_header(previous, current, a):
-        return Miss("context_unverified")
     anchors = []
     fields = []
     for s in previous, current:
-        if visible_state(s):
+        if "authentication" in visible_state(s):
             return Miss("handoff_required")
         anchor = header_anchor(s, a)
         if (
@@ -385,7 +333,7 @@ def _ax_header_matches_name(label: str | None, guard: str, *, is_header: bool) -
 
 
 def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None, fresh_header=None):
-    """Verify protected send target from AX text/header + pixel stability (no OCR required).
+    """Verify a reviewed send target from the AX field and header text (no OCR required).
 
     Returns Match((x, y), button, "scoped_point_ax") on verified AX match.
     Returns Miss("ax_unavailable") when AX lacks field or header evidence so caller may fall back to OCR.
@@ -402,10 +350,10 @@ def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None, fre
         return Miss("invalid_control_region")
     if snapshot is None:
         return Miss("ax_unavailable")
-    if set(snapshot.interruptions) & {"authentication_prompt", "system_alert", "permission_dialog"}:
+    if "authentication_prompt" in snapshot.interruptions:
         return Miss("handoff_required")
     for s in (previous, current):
-        if getattr(s, "ocr_ran", True) and visible_state(s):
+        if getattr(s, "ocr_ran", True) and "authentication" in visible_state(s):
             return Miss("handoff_required")
 
     anchor = ax_header_anchor(snapshot, a, geometry=geom)
@@ -413,22 +361,13 @@ def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None, fre
     if anchor is not None:
         if overlaps(anchor.visible_bounds, box) or overlaps(anchor.visible_bounds, button):
             return Miss("context_unverified")
-        if is_header and not header_pixels_stable(previous, current, a):
-            # Allow a live AX-revalidated header anchor when only a subtitle (e.g. "typing...") animated.
-            header_revalidated = (
-                fresh_header is not None
-                and fresh_header.visible is not False
-                and fresh_header.enabled is not False
-                and not fresh_header.secure
-                and _ax_header_matches_name(fresh_header.label, (a.get("guard") or "").strip(), is_header=True)
-            )
-            if not header_revalidated:
-                return Miss("context_unverified")
+        # The tree may be seconds old. A live read of the header says who the chat is now.
+        if (fresh_header is not None and fresh_header.label
+                and not _ax_header_matches_name(fresh_header.label, a["guard"].strip(), is_header=is_header)):
+            return Miss("context_unverified")
     else:
         # Allow OCR header anchor only if OCR already ran on both frames; otherwise signal fallback.
         if getattr(previous, "ocr_ran", True) and getattr(current, "ocr_ran", True):
-            if is_header and not header_pixels_stable(previous, current, a):
-                return Miss("context_unverified")
             ocr_a0 = header_anchor(previous, a)
             ocr_a1 = header_anchor(current, a)
             if (

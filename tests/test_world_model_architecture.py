@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, Mock, patch
 from PIL import Image
 
 from kestrel.action_router import ActionRouter
-from kestrel.approval import classify_action
 from kestrel.ax_archive import AXRect, AXTranslationObject
 from kestrel.ax_remote import (
     AXAppInfo,
@@ -722,17 +721,7 @@ class TestP1GoalExecutorAndP2P3Features(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["coverage"]["ax_truncated"])
         self.assertFalse(res["verified"])
 
-    async def test_set_all_stops_on_ambiguity_and_forbids_consequential(self):
-        # Consequential targets rejected at schema/validation AND approval boundaries
-        bad_goal = {
-            "op": "set_all",
-            "target": {"role": "button", "label": "Delete"},
-            "desired": {"visible": False},
-        }
-        with self.assertRaises(ValueError):
-            validate(bad_goal)
-        self.assertEqual(classify_action(bad_goal).reason, "batch_consequential_forbidden")
-
+    async def test_set_all_stops_on_ambiguity(self):
         # Ambiguous identical switches stop early without guessing
         dev = _FakeAlarmDevice(unique_tokens=False)
         dev.pages = [[["Alarm", "dup", True, 200.0], ["Alarm", "dup", True, 270.0]]]

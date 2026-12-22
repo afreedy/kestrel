@@ -10,7 +10,7 @@ The MCP client receives screenshots and recognized text. Its provider may proces
 - **Vision OCR.** Text recognition runs in-process through Apple's on-device Vision framework.
 - **Paired device metadata.** Stored in `~/.local/share/kestrel/device.json` (or `$KESTREL_STATE_DIR`) with `0600` file permissions inside a `0700` directory. Contains UDID, display geometry, device name, and iOS version. Raw iOS pairing certificates remain managed by macOS and `pymobiledevice3`.
 - **Cached installed app list.** Stored in `~/.local/share/kestrel/apps-cache.json` (`0600`) to avoid repeated device listings.
-- **Navigation recipes and verification hints.** Stored in `~/Library/Application Support/Kestrel/` (or `$KESTREL_DATA_DIR`) as local SQLite databases (`recipes.sqlite3`, `verification.sqlite3`). Neither stores screenshots, passwords, or consequential actions.
+- **Navigation recipes and verification hints.** Stored in `~/Library/Application Support/Kestrel/` (or `$KESTREL_DATA_DIR`) as local SQLite databases (`recipes.sqlite3`, `verification.sqlite3`). Neither stores screenshots or passwords. A recipe is the list of steps from a batch that worked, so it can include a tap on Send or Delete. It is offered to the client and never replayed on its own.
 
 ## Agent setup
 
@@ -18,7 +18,7 @@ The agent installer writes the selected client’s user settings. It checks the 
 
 ## Clipboard use
 
-In Mac and client modes, Kestrel asks once per request before using the iPhone
+By default Kestrel does not ask before clipboard use. In Mac and client modes, Kestrel asks once per request before using the iPhone
 clipboard. Review the proposed values before approving. Kestrel temporarily
 reads the previous clipboard and tries to restore it after each paste if it
 still contains the pasted text. Sync or interruption can leave text on the

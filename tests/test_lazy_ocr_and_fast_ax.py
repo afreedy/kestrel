@@ -372,10 +372,13 @@ class AXFirstPrepareMessageAndVerifiedTap(unittest.IsolatedAsyncioTestCase):
 
         self.video.publish(f2)
         self.sess._raw_screen = AsyncMock(return_value=Screen(f2, (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False))
-        self.sess.ax_reader.read_element_state = AsyncMock(return_value=(fld_node, None))
-        # Live header revalidation confirms recipient is still "Alex" (subtitle changed to "typing...").
-        typing_hdr = replace(hdr_node, label="Alex\ntyping...")
-        self.sess.ax_reader.revalidate = AsyncMock(return_value=(True, "ok", typing_hdr))
+        # The header is re-read live; a "typing..." subtitle must not matter.
+        live = {"header": replace(hdr_node, label="Alex\ntyping...")}
+
+        async def read_state(rsd, node, **kw):
+            return (live["header"] if node is hdr_node or node.node_id == "hdr" else fld_node), None
+
+        self.sess.ax_reader.read_element_state = AsyncMock(side_effect=read_state)
 
         args = {
             "op": "verify_field",
@@ -393,12 +396,10 @@ class AXFirstPrepareMessageAndVerifiedTap(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["verify_source"], "ax_state")
         # Reused cached AX snapshot without polling a full tree!
         self.sess.live_ax.get_fresh_tree.assert_not_awaited()
-        self.sess.ax_reader.read_element_state.assert_awaited_once()
-        self.sess.ax_reader.revalidate.assert_awaited_once()
+        self.assertEqual(self.sess.ax_reader.read_element_state.await_count, 2)
 
         # If header actually switched to a different recipient, must still fail closed.
-        switched_hdr = replace(hdr_node, label="Jordan\ntyping...")
-        self.sess.ax_reader.revalidate = AsyncMock(return_value=(True, "ok", switched_hdr))
+        live["header"] = replace(hdr_node, label="Jordan\ntyping...")
         self.sess.token = "frame2"
         self.sess.previous = Screen(f1, (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
         res_bad = await self.sess.run(dict(args, frame="frame2"))
@@ -640,23 +641,6 @@ class FastAXOptimizations(unittest.IsolatedAsyncioTestCase):
         await raw_client.close(fast=True)
         ctrl_chan.invoke.assert_awaited_once_with("clientNeedsAccessibility:", False)
         self.assertEqual(raw_client.cleanup["subscriptionStop"], "acknowledged")
-
-    def test_translucent_navbar_sticker_passes_and_chat_switch_fails_closed(self):
-        img1 = _make_chat_image()
-        # Small animated sticker patch (~1.5% of header pixels) behind translucent navbar -> still stable.
-        img_sticker = _make_chat_image()
-        ImageDraw.Draw(img_sticker).rectangle((10, 100, 35, 122), fill=(40, 200, 120))
-        # Large chat-switch / overlay banner (>25% of header pixels) -> fails closed.
-        img_switched = _make_chat_image(banner=True)
-
-        s1 = Screen(_pixel_frame(img1), (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
-        s_sticker = Screen(_pixel_frame(img_sticker), (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
-        s_switched = Screen(_pixel_frame(img_switched), (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
-        args = {"context_box": [0, 50, 440, 136], "guard": "Alex"}
-        self.assertTrue(readback.header_pixels_stable(s1, s_sticker, args))
-        self.assertFalse(readback.header_pixels_stable(s1, s_switched, args))
-        # Comma-separated iOS AX header label matches cleanly.
-        self.assertTrue(readback._ax_header_matches_name("Alex, last seen recently", "Alex", is_header=True))
 
     async def test_live_video_laggy_preview_does_not_double_type(self):
         video = Video(geometry=DEFAULT_GEOMETRY, lazy_ocr=True)

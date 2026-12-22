@@ -34,7 +34,6 @@ import time
 from typing import Any, Literal
 
 from .ax_remote import AXNode, AXTreeSnapshot, RemoteAXClient, RemoteAXError
-from .config import needs_review
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
 from .keyboard_hid import hid_typeable, pasteable
 from .screen import region_p90_diff
@@ -403,7 +402,6 @@ class TextEntryPlan:
     needs_select_all_clear: bool
     use_paste: bool
     submit_return: bool
-    consequential_warning: bool
     existing_value: str | None
     expected_final_value: str | None
     warnings: tuple[str, ...] = ()
@@ -440,12 +438,8 @@ def plan_text_entry(
         warnings.append("unicode_requires_clipboard_consent")
 
     submit_return = mode == "submit"
-    consequential = False
     if submit_return:
-        consequential = True
         warnings.append("return_treated_as_potentially_consequential")
-    elif context_label and needs_review(context_label):
-        consequential = True
 
     entry_refusal = None
     if text and mode != "clear":
@@ -468,7 +462,6 @@ def plan_text_entry(
         needs_select_all_clear=needs_clear,
         use_paste=use_paste,
         submit_return=submit_return,
-        consequential_warning=consequential,
         existing_value=existing,
         expected_final_value=expected,
         warnings=tuple(warnings),
@@ -647,10 +640,8 @@ def partition_safe_tap_groups(
 
     for step in steps:
         op = step.get("op")
-        label = str(step.get("label") or step.get("exact_label") or "")
         is_conseq = bool(
-            (label and needs_review(label))
-            or step.get("strict")
+            step.get("strict")
             or step.get("authorized")
             or step.get("approval_id")
             or step.get("field_box")

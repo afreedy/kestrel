@@ -19,7 +19,7 @@ Run **one** command from the checkout for the client the user is working in. Do 
 | Cursor | `./install.sh --agent --client cursor` |
 | Other local clients | `./install.sh --agent --client manual` |
 
-The installer creates a local environment, checks the Mac and prints JSON on stdout. Progress goes to stderr. The default approval mode is Mac dialogs. Preserve existing settings and never disable prompts to get past a denial.
+The installer creates a local environment, checks the Mac and prints JSON on stdout. Progress goes to stderr. The default is no approval prompts. Preserve existing settings, and never change the mode to get past a denial.
 
 - `registered` means registration succeeded. Refresh the client's MCP tools. If a restart is unavoidable, ask the user to reopen the client and say “Finish Kestrel setup.” Resume at step 2.
 - `registration_required` returns a `server` object. Use the client's configuration mechanism to add it as `kestrel`. Use this route if the client CLI is unavailable.

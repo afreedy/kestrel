@@ -35,7 +35,7 @@ from .bridge import (
     select_display,
     usb_devices,
 )
-from .config import BUILD, DEFAULT_MS, needs_review
+from .config import BUILD, DEFAULT_MS
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry, resolve_geometry
 from .recovery_lessons import Lessons
 from .screen import Screen, region_p90_diff
@@ -438,13 +438,13 @@ def guard_for(previous, args, geometry: ScreenGeometry | None = None):
     geom = geometry or resolve_geometry(previous)
     target = parse_target(args, geometry=geom)
     if args.get("op") == "type" and not target.label and not target.near:
-        strict_target = parse_target({**args, "strict": True}, geometry=geom)
-        return lambda s: isinstance(resolve_target(strict_target, s, previous), Match)
+        # Typing into a focused field: a blinking cursor or new message must not stop it.
+        return lambda s: not target.guard or workflow.has(s, target.guard)
 
     if args.get("op") == "swipe" and not target.strict and not target.navigation:
 
         def swipe_guard(s):
-            if set(workflow.visible_state(s)) - {"pending"}:
+            if "authentication" in workflow.visible_state(s):
                 return False
             return not target.guard or workflow.has(s, target.guard)
 
@@ -457,15 +457,9 @@ def guard_for(previous, args, geometry: ScreenGeometry | None = None):
 
 
 def check_typing_target(screen, point):
-    if (set(workflow.visible_state(screen)) & {"authentication", "interruption"}
+    if ("authentication" in workflow.visible_state(screen)
             or any(sensitive_field(line.text) for line in overlapping_lines(screen, point, pad=8))):
         raise GuardMiss("handoff_required")
-
-
-def _is_consequential(screen, match):
-    if match.text and needs_review(match.text):
-        return True
-    return any(needs_review(line.text) for line in overlapping_lines(screen, match.point, pad=8))
 
 
 def _match_app(pairs, qf):
@@ -1068,16 +1062,13 @@ class Session:
         if set(a) - ROUTING_METADATA - (COORD_ROUTE_KEYS if coord else AUTO_ROUTE_KEYS):
             return a, "ocr:args"
         label = a.get("label")
-        if label and (needs_review(label) or sensitive_field(label)):
-            return a, "ocr:review_label"
+        if label and sensitive_field(label):
+            return a, "ocr:sensitive_label"
         if coord:
             point = (a["x"], a["y"])
-            # Coordinates were chosen on a frame. Only route when that frame is the latest one,
-            # and keep the OCR path's refusal to tap near review text.
+            # Coordinates were chosen on a frame. Only route when that frame is the latest one.
             if self.previous is None or (a.get("frame") and a["frame"] != self.token):
                 return a, "ocr:stale_frame"
-            if any(needs_review(l.text) for l in overlapping_lines(self.previous, point, pad=8)):
-                return a, "ocr:review_label"
         b = self.device
         if getattr(b.video, "still", False) is True:
             return a, "ocr:still_capture"
@@ -1120,12 +1111,8 @@ class Session:
                 return a, "ocr:no_control_at_point"
             if ctrl.disagreement and not ctrl.can_recheck_ax:
                 return a, "ocr:source_disagreement"
-            if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
-                return a, "ocr:review_label"
-            if not ctrl.label and self.previous is not None and not getattr(self.previous, "ocr_ran", True):
-                prev_ocr = await self._ensure_ocr_screen(self.previous)
-                if any(needs_review(l.text) for l in overlapping_lines(prev_ocr, point, pad=8)):
-                    return a, "ocr:review_label"
+            if ctrl.label and sensitive_field(ctrl.label):
+                return a, "ocr:sensitive_label"
             routed = {k: v for k, v in a.items() if k not in ("x", "y", "frame")}
             # Tap the agent's exact point. A row's center can do something different from its checkbox.
             routed.update(ref=ctrl.ref, _auto_routed=True, _tap_point=point, _frame_guard=True)
@@ -1183,8 +1170,8 @@ class Session:
         ctrl = res.control
         if ctrl.source not in ("ax", "fused"):
             return a, "ocr:vision_only"
-        if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
-            return a, "ocr:review_label"
+        if ctrl.label and sensitive_field(ctrl.label):
+            return a, "ocr:sensitive_label"
         if a["op"] == "type" and ctrl.role not in _EDITABLE_ROLES:
             return a, "ocr:not_editable"
         if a["op"] == "type" and ctrl.value and not ctrl.value_matches_placeholder:
@@ -1245,6 +1232,14 @@ class Session:
             **_line_fields(screen),
             **encoded,
         }
+
+    async def _live_header(self, rsd, snapshot, a):
+        """Re-read the conversation header element behind a reviewed send, in one round trip."""
+        ctrl = readback.ax_header_anchor(snapshot, a, geometry=self.geometry) if snapshot else None
+        if rsd is None or ctrl is None or ctrl.ax_node is None or ctrl.ax_node.translation is None:
+            return None
+        fresh, _ = await self.ax_reader.read_element_state(rsd, ctrl.ax_node, timeout_s=1.2)
+        return fresh
 
     async def add_lines(self, result):
         """Fill in the text of a result whose frame has not been read yet.
@@ -1307,7 +1302,7 @@ class Session:
 
         def locate(screen):
             risks = set(workflow.visible_state(screen))
-            if risks & {"authentication", "interruption"} or (in_batch and risks - {"pending"}):
+            if "authentication" in risks:
                 raise GuardMiss("handoff_required")
             res = (
                 readback.protected_target(previous, screen, scope)
@@ -1323,15 +1318,6 @@ class Session:
                 return None
             if target.op == "type":
                 check_typing_target(screen, res.point)
-            if target.op == "type" and res.method == "ocr_substring":
-                state["miss"] = Miss("exact_field_required")
-                return None
-            if target.op == "tap" and not scope and readback.composer_send(screen, res.point):
-                state["miss"] = Miss("message_verification_required")
-                raise GuardMiss("message_verification_required")
-            if not target.strict and _is_consequential(screen, res):
-                state["miss"] = Miss("separate_authorization_required")
-                raise GuardMiss("separate_authorization_required")
             is_live_frame = isinstance(getattr(screen, "frame", None), Frame)
             if is_live_frame and not was_stationary(res):
                 prev_pt = state["pending"]
@@ -1630,25 +1616,15 @@ class Session:
                     fresh_field, _ = await self.ax_reader.read_element_state(
                         rsd_rev, proof_ctrl.ax_node, timeout_s=1.2
                     )
+                fresh_header = await self._live_header(rsd_rev, proof_snap, a)
                 ax_check = readback.protected_target_ax(
-                    self.previous, current_raw, a, proof_snap, fresh_field=fresh_field
+                    self.previous, current_raw, a, proof_snap, fresh_field=fresh_field, fresh_header=fresh_header
                 )
-                if isinstance(ax_check, Miss) and ax_check.reason == "context_unverified" and rsd_rev is not None:
-                    hdr_ctrl = readback.ax_header_anchor(proof_snap, a, geometry=geom)
-                    if hdr_ctrl is not None and hdr_ctrl.ax_node is not None and hdr_ctrl.ax_node.translation is not None:
-                        ok_hdr, _, fresh_hdr = await self.ax_reader.revalidate(
-                            rsd_rev, hdr_ctrl.ax_node, geometry=geom, timeout_s=1.5
-                        )
-                        if ok_hdr and fresh_hdr is not None:
-                            ax_check = readback.protected_target_ax(
-                                self.previous, current_raw, a, proof_snap,
-                                fresh_field=fresh_field, fresh_header=fresh_hdr,
-                            )
                 if isinstance(ax_check, Miss) and ax_check.reason == "ax_unavailable":
                     current_ocr = await self._ensure_ocr_screen(current_raw)
                     prev_ocr = await self._ensure_ocr_screen(self.previous)
                     ax_check = readback.protected_target_ax(
-                        prev_ocr, current_ocr, a, proof_snap, fresh_field=fresh_field
+                        prev_ocr, current_ocr, a, proof_snap, fresh_field=fresh_field, fresh_header=fresh_header
                     )
                 if isinstance(ax_check, Miss):
                     return await self.withheld("approval_context_changed", start)
@@ -1659,7 +1635,7 @@ class Session:
                 unchanged = (readback.stable_header(prev_for_review, current, a) if scoped_review
                              else same_content(prev_for_review, current))
                 if (not unchanged
-                        or set(workflow.visible_state(current)) & {"authentication", "interruption"}):
+                        or "authentication" in workflow.visible_state(current)):
                     return await self.withheld("approval_context_changed", start)
         if op in ("launch", "control"):
             self.lessons.launch(None)
@@ -1805,30 +1781,11 @@ class Session:
                             fresh_field, _ = await self.ax_reader.read_element_state(
                                 rsd_vf, field_ctrl.ax_node, timeout_s=1.2
                             )
+                        fresh_header = await self._live_header(rsd_vf, ax_snap, a)
                         ax_checked = readback.protected_target_ax(
-                            prev_screen, current_raw, a, ax_snap, fresh_field=fresh_field
+                            prev_screen, current_raw, a, ax_snap, fresh_field=fresh_field,
+                            fresh_header=fresh_header,
                         )
-                        if isinstance(ax_checked, Miss) and ax_checked.reason == "context_unverified":
-                            # Animated chat subtitle (e.g. "typing...") can move header pixels;
-                            # revalidate the AX header anchor live to prove the recipient is unchanged.
-                            hdr_ctrl = readback.ax_header_anchor(ax_snap, a, geometry=geom)
-                            if (
-                                hdr_ctrl is not None
-                                and hdr_ctrl.ax_node is not None
-                                and hdr_ctrl.ax_node.translation is not None
-                            ):
-                                ok_hdr, _, fresh_hdr = await self.ax_reader.revalidate(
-                                    rsd_vf, hdr_ctrl.ax_node, geometry=geom, timeout_s=1.5
-                                )
-                                if ok_hdr and fresh_hdr is not None:
-                                    ax_checked = readback.protected_target_ax(
-                                        prev_screen,
-                                        current_raw,
-                                        a,
-                                        ax_snap,
-                                        fresh_field=fresh_field,
-                                        fresh_header=fresh_hdr,
-                                    )
                         if not isinstance(ax_checked, Miss):
                             self.lessons.record(current_raw, a, None)
                             data = await self.snapshot(current_raw, start)
@@ -1850,7 +1807,7 @@ class Session:
                 if ax_snap is not None and field_ctrl is not None:
                     # AX has the field, only header anchor needed OCR; still trust AX for draft text.
                     ax_retry = readback.protected_target_ax(
-                        prev_ocr, current, a, ax_snap, fresh_field=fresh_field
+                        prev_ocr, current, a, ax_snap, fresh_field=fresh_field, fresh_header=fresh_header
                     )
                     if not isinstance(ax_retry, Miss):
                         self.lessons.record(current, a, None)
@@ -1894,14 +1851,17 @@ class Session:
                         fresh_field, _ = await self.ax_reader.read_element_state(
                             rsd_tap, proof_ctrl.ax_node, timeout_s=1.2
                         )
+                    fresh_header = await self._live_header(rsd_tap, proof_snap, a)
                     ax_check = readback.protected_target_ax(
-                        prev_screen, current_raw, a, proof_snap, fresh_field=fresh_field
+                        prev_screen, current_raw, a, proof_snap, fresh_field=fresh_field,
+                        fresh_header=fresh_header,
                     )
                     if isinstance(ax_check, Miss) and ax_check.reason == "ax_unavailable":
                         current_ocr = await self._ensure_ocr_screen(current_raw)
                         prev_ocr = await self._ensure_ocr_screen(prev_screen)
                         ax_check = readback.protected_target_ax(
-                            prev_ocr, current_ocr, a, proof_snap, fresh_field=fresh_field
+                            prev_ocr, current_ocr, a, proof_snap, fresh_field=fresh_field,
+                            fresh_header=fresh_header,
                         )
                     if isinstance(ax_check, Miss):
                         return await self.withheld(ax_check.reason, start, args=a)
@@ -2082,7 +2042,6 @@ class Session:
                 goal_payload,
                 refresh=self._refresh_world,
                 mark_input=self._sync_goal_input,
-                allow_consequential=bool(a.get("_engine_approved")),
             )
             final_vis = self.world.latest_screen if hasattr(self.world.latest_screen, "lines") else await asyncio.to_thread(b.video.screen)
             snap_data = await self.snapshot(final_vis, start)
@@ -2105,8 +2064,8 @@ class Session:
                 current_vis = await self._raw_screen()
                 active_snap, _ = await self._build_structured_snapshot(current_vis, view="elements")
             snap_ms = (time.monotonic() - t_snap) * 1000.0
-            if set(active_snap.interruptions) & {"authentication_prompt", "system_alert"}:
-                return await self.withheld("interruption_blocked", start, args=a)
+            if "authentication_prompt" in active_snap.interruptions:
+                return await self.withheld("handoff_required", start, args=a)
             query = SemanticQuery(
                 ref=a.get("ref"),
                 role=a.get("role"),
@@ -2154,9 +2113,6 @@ class Session:
             ctrl = sem_res.control
             if op == "type" and (ctrl.secure or sensitive_field(ctrl.label)):
                 return await self.withheld("handoff_required", start, args=a)
-            is_consequential = bool(ctrl.label and needs_review(ctrl.label))
-            if is_consequential and not a.get("_engine_approved"):
-                return await self.withheld("separate_authorization_required", start, args=a)
 
             expect_val = {"absent": a["absent"]} if "absent" in a else a.get("expect")
             typed_expect = TypedCondition.from_dict(expect_val) if isinstance(expect_val, dict) else None
@@ -2205,15 +2161,14 @@ class Session:
                     )
                     return data
 
-            # Live AX revalidation (Candidate B): always run for consequential/strict/explicitly requested
-            # targets; skip redundant 3-RTT check on fresh non-consequential snapshots in fast mode.
+            # Live AX revalidation (Candidate B): always run for strict or explicitly requested
+            # targets; skip the redundant 3-RTT check on fresh snapshots in fast mode.
             t_reval = time.monotonic()
             rsd = getattr(getattr(b, "info", None), "rsd", None)
             snap_ts = active_snap.timestamps.get("ax_arrived_ns") or active_snap.timestamps.get("built_ns")
             snap_age_s = (time.monotonic_ns() - int(snap_ts)) / 1e9 if snap_ts else 999.0
             need_reval = bool(
-                is_consequential
-                or ctrl.can_recheck_ax
+                ctrl.can_recheck_ax
                 or a.get("_visual_hint")
                 or a.get("strict")
                 or a.get("revalidate")
@@ -2269,8 +2224,8 @@ class Session:
                 if need_pre_ocr:
                     current = await self._ensure_ocr_screen(current)
             if getattr(current, "ocr_ran", True):
-                if set(workflow.visible_state(current)) & {"authentication", "interruption", "permission"}:
-                    return await self.withheld("interruption_blocked", start)
+                if "authentication" in workflow.visible_state(current):
+                    return await self.withheld("handoff_required", start)
                 if a.get("guard") and not workflow.has(current, a["guard"]):
                     return await self.withheld("guard_changed", start)
                 if a.get("_visual_hint"):
@@ -2283,10 +2238,6 @@ class Session:
                     prev_fg = await self._ensure_ocr_screen(self.previous)
                     if not guard_for(prev_fg, {"op": "tap", "x": tx, "y": ty}, geometry=geom)(current):
                         return await self.withheld("guard_changed", start)
-                if not a.get("_engine_approved") and any(
-                    needs_review(line.text) for line in overlapping_lines(current, sem_res.point, pad=8)
-                ):
-                    return await self.withheld("separate_authorization_required", start)
             plan = None
             if op == "type":
                 if getattr(current, "ocr_ran", True):
@@ -2305,8 +2256,6 @@ class Session:
                 )
                 if plan.entry_refusal:
                     return await self.withheld(plan.entry_refusal, start, args=a)
-                if plan.consequential_warning and not a.get("_engine_approved"):
-                    return await self.withheld("separate_authorization_required", start, args=a)
                 if plan.needs_select_all_clear or plan.mode in ("clear", "submit"):
                     return await self.withheld("field_review_required", start, args=a)
             self.input_guard.begin_touch("hid")
@@ -2641,14 +2590,6 @@ class Session:
                 "verified": False,
             }
 
-        if op == "control" and a["action"] == "search":
-            if (
-                not pending
-                or a["guard"] != pending
-                or not a.get("expect")
-                or workflow.has(prev_screen, a["expect"])
-            ):
-                return await self.withheld("search_context_required", start)
         if op == "swipe" and a.get("until"):
             return await self._run_scroll_until(a, start, fast_preview=fast_preview)
 
@@ -2785,22 +2726,13 @@ class Session:
             if op == "control":
                 if a["action"] in actions.KEYS or a["action"] == "paste":
                     await b.prepare_keyboard()
-                check = guard_for(prev_screen, a, geometry=geom)
+                # Without a guard word the point is simply used; key presses have no target at all.
+                check = guard_for(prev_screen, a, geometry=geom) if a.get("guard") else (lambda _s: True)
 
                 def control_guard(s):
-                    if set(workflow.visible_state(s)) & {"authentication", "interruption"} or not check(s):
+                    if "authentication" in workflow.visible_state(s) or not check(s):
                         return False
-                    if a["action"] != "search":
-                        return True
-                    line = s.find(pending)
-                    search_limit = resolve_geometry(s, geom).search_band_bottom
-                    return bool(
-                        line
-                        and line.center[1] < search_limit
-                        and not s.has(
-                            r"(?i)\b(send|message|password|checkout|sign in|payment|post|offer)\b"
-                        )
-                    )
+                    return True
 
                 async def perform_control():
                     if a["action"] == "paste":
@@ -2954,7 +2886,7 @@ class Session:
                 or (miss.reason if miss else None)
                 or (
                     str(exc)
-                    if str(exc) in ("separate_authorization_required", "handoff_required", "frame_too_old")
+                    if str(exc) in ("handoff_required", "frame_too_old")
                     else None
                 )
                 or "guard_changed"
@@ -3062,7 +2994,6 @@ class Session:
             verified
             and op == "type"
             and readback.search_field(a)
-            and not needs_review(a.get("label", ""))
             and locate_state
             and locate_state["match"]
             and locate_state["match"].method in ("ocr_exact", "ocr_normalized")
@@ -3180,19 +3111,6 @@ class Session:
                     args["frame"] = request["frame"]
                 elif index > 0 and args["op"] in ("tap", "swipe", "type") and self.token:
                     args["frame"] = self.token
-                if (
-                    args["op"] == "tap"
-                    and "x" in args
-                    and "y" in args
-                    and not args.get("label")
-                    and self.previous
-                ):
-                    if any(
-                        needs_review(line.text)
-                        for line in overlapping_lines(self.previous, (args["x"], args["y"]), pad=8)
-                    ):
-                        data = await self.withheld("separate_authorization_required", time.monotonic())
-                        break
             except Exception as exc:
                 data = {"error": safe_error(exc), "phase": "preflight", "executed": False}
                 break

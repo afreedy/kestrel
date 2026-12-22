@@ -21,7 +21,6 @@ import time
 from typing import Any, Awaitable, Callable, Literal
 
 from .action_router import ActionRouter
-from .config import needs_review
 from .execution import LoopGuard, ScrollTracker, plan_text_entry
 from .guards import DISAGREEMENT_REASONS, PreconditionGuard, find_matching_controls
 from .recovery import RecoveryEngine
@@ -159,23 +158,6 @@ class GoalExecutor:
 
         if {"ref", "index"} & target_sel.keys():
             raise ValueError("Use goal for a snapshot ref or index")
-
-        # Safety check on selector text before touching anything
-        for key in ("label", "exact_label", "within"):
-            val = target_sel.get(key)
-            if isinstance(val, str) and needs_review(val):
-                return {
-                    "op": "set_all",
-                    "scope": scope,
-                    "outcome": "withheld",
-                    "executed": False,
-                    "verified": False,
-                    "error": "batch_consequential_forbidden",
-                    "reason": "consequential_goal_target_forbidden",
-                    "actions": [],
-                    "coverage": {"status": "stopped_early", "reached_end_of_list": False, "ax_truncated": False},
-                    "ms": round((time.monotonic() - t_start) * 1000.0, 1),
-                }
 
         # A checked filter selects work, not the population whose state must be proven.
         base_sel = {k: v for k, v in target_sel.items() if k != "checked"}
@@ -328,7 +310,6 @@ class GoalExecutor:
                     target=ctrl,
                     op="tap",
                     postcondition=desired,
-                    allow_consequential=False,
                     require_fresh_generation=False,
                 )
                 if guard_dec.status == "refresh_required":
@@ -338,7 +319,6 @@ class GoalExecutor:
                         target=ctrl,
                         op="tap",
                         postcondition=desired,
-                        allow_consequential=False,
                         require_fresh_generation=False,
                     )
 
@@ -651,7 +631,6 @@ class GoalExecutor:
         *,
         refresh: RefreshCallback,
         mark_input: Callable[[], None] | None = None,
-        allow_consequential: bool = False,
     ) -> dict[str, Any]:
         """Execute a single verified control goal with typed precondition, postcondition, and 5-state outcome."""
         t_start = time.monotonic()
@@ -686,7 +665,6 @@ class GoalExecutor:
             precondition=precond,
             postcondition=postcond,
             registry=self.refs,
-            allow_consequential=allow_consequential,
             require_fresh_generation=False,
         )
         if guard_dec.status == "refresh_required":
@@ -698,7 +676,6 @@ class GoalExecutor:
                 precondition=precond,
                 postcondition=postcond,
                 registry=self.refs,
-                allow_consequential=allow_consequential,
                 require_fresh_generation=False,
             )
 
@@ -740,7 +717,6 @@ class GoalExecutor:
         bundle_id = snap.app.get("bundle_id") if snap else None
         screen_key = compute_screen_key(snap, scope=scope)
         before_screen = self.world.latest_screen
-        is_consequential = bool(ctrl.label and needs_review(ctrl.label))
         is_toggle = ctrl.role in ("switch", "checkbox") or (postcond is not None and postcond.checked is not None)
 
         expected_text: str | None = None
@@ -763,17 +739,6 @@ class GoalExecutor:
                     "executed": False,
                     "verified": False,
                     "error": plan.entry_refusal,
-                    "recoverable": True,
-                    "ms": round((time.monotonic() - t_start) * 1000.0, 1),
-                }
-            if plan.consequential_warning and not allow_consequential:
-                return {
-                    "op": "goal",
-                    "action": action_kind,
-                    "outcome": "withheld",
-                    "executed": False,
-                    "verified": False,
-                    "error": "separate_authorization_required",
                     "recoverable": True,
                     "ms": round((time.monotonic() - t_start) * 1000.0, 1),
                 }
@@ -853,7 +818,7 @@ class GoalExecutor:
             postcondition=postcond,
             target_control=ctrl,
             before_screen=before_screen,
-            consequential=is_consequential,
+            consequential=False,
             is_toggle=is_toggle,
             expected_text=expected_text,
             action_signature=f"{action_kind}:{ctrl.role}:{ctrl.label or ctrl.ref}",

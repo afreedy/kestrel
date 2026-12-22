@@ -16,7 +16,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         m.validate(plan)
         self.assertEqual(bind(plan)["steps"][1]["label"], "Timers")
         self.assertEqual(plan["steps"][1]["label"], "$2")
-        for inputs in (["Clock", "Send"], ["Clock"], ["Clock", "Timers", "extra"]):
+        for inputs in (["Clock"], ["Clock", "Timers", "extra"]):
             with self.assertRaises(ValueError):
                 m.validate(dict(plan, inputs=inputs))
 
