@@ -167,6 +167,8 @@ class ControlNode:
     source: Literal["ax", "vision", "fused"] = "vision"
     inferred_fields: tuple[str, ...] = ()
     disagreement: str | None = None
+    # Only the live input path can settle an ordinary OCR mismatch using AX.
+    can_recheck_ax: bool = False
     external_process: bool = False
     value_matches_placeholder: bool = False
     redacted: bool = False
@@ -424,12 +426,12 @@ def detect_interruptions(
     elif has_sheet:
         modal_state = "sheet"
 
-    # Top banner detection from OCR lines in the top status/banner band
+    # Top banner detection from OCR lines below the status bar (ignore clock, 5G signal, and back-to-app links)
     if screen is not None and hasattr(screen, "lines"):
         geom = getattr(screen, "geometry", DEFAULT_GEOMETRY)
         banner_lines = [
             ln.text for ln in screen.lines
-            if ln.box[1] >= 12 and ln.box[3] <= geom.banner_bottom and len(ln.text.strip()) >= 8
+            if ln.box[1] >= geom.status_bar_height and ln.box[3] <= geom.banner_bottom and len(ln.text.strip()) >= 8
         ]
         if len(banner_lines) >= 2 and modal_state == "none":
             modal_state = "banner"
@@ -520,6 +522,7 @@ def build_snapshot(
     expected_bundle: str | None = None,
     text_limit: int = 240,
     display_orientation: str = "rot0",
+    include_keyboard_keys: bool = False,
 ) -> ScreenSnapshot:
     """Fuse native AX tree + Mirror/still Vision screen into one unified ScreenSnapshot."""
     t0 = time.monotonic()
@@ -640,6 +643,7 @@ def build_snapshot(
             # Skip full-screen application/container nodes so sparse AX trees preserve Vision fallback.
             source: Literal["ax", "vision", "fused"] = "ax"
             disagreement: str | None = None
+            can_recheck_ax = False
             is_leaf_or_control = (not node.is_application) and (
                 not node.children or node.role in ACTIONABLE_ROLES
             )
@@ -658,14 +662,34 @@ def build_snapshot(
                     # Only flag when OCR reads distinct multi-letter words (>=3 letters) so symbols
                     # like "+", "×", "=" never falsely conflict with spoken AX labels ("Add", "Equals").
                     if not node.children and node.label and not secure:
-                        ocr_joined = " ".join(ln.text.strip() for _, ln in overlapping).casefold()
+                        parts = [" ".join(ln.text.casefold().split()) for _, ln in overlapping]
+                        ocr_joined = " ".join(parts)
                         ocr_letters = "".join(ch for ch in ocr_joined if ch.isalpha())
-                        ax_norm = node.label.strip().casefold()
+                        ax_norm = " ".join(node.label.casefold().split())
                         ax_val = (value or "").strip().casefold()
-                        matches_label = (ax_norm in ocr_joined) or (ocr_joined in ax_norm)
+                        # A single accessible row can contain a title, preview and timestamp.
+                        # Its title alone may be the visible part of a longer spoken label.
+                        title = " ".join(node.label.splitlines()[0].casefold().split())
+                        title_matches = len(title) >= 3 and title in parts
+                        matches_label = title_matches or ax_norm in ocr_joined or ocr_joined in ax_norm
                         matches_val = bool(ax_val) and ((ax_val in ocr_joined) or (ocr_joined in ax_val))
-                        if len(ax_norm) >= 3 and len(ocr_letters) >= 3 and not matches_label and not matches_val:
+                        # Empty text fields render their placeholder, which can differ from the AX label.
+                        ax_ph = (placeholder or "").strip().casefold()
+                        matches_ph = bool(ax_ph) and ((ax_ph in ocr_joined) or (ocr_joined in ax_ph))
+                        if (
+                            len(ax_norm) >= 3
+                            and len(ocr_letters) >= 3
+                            and not matches_label
+                            and not matches_val
+                            and not matches_ph
+                        ):
                             disagreement = "ax_vision_text_mismatch"
+                            can_recheck_ax = (
+                                node.role in ("button", "tab", "link", "switch", "checkbox")
+                                and node.translation is not None and not node.external_process
+                                and not needs_review(node.label)
+                                and not any(needs_review(part) or sensitive_field(part) for part in parts)
+                            )
                             warnings.append(f"disagreement:{ref}")
 
             act_pt = node.activation_point
@@ -701,6 +725,7 @@ def build_snapshot(
                     source=source,
                     inferred_fields=node.inferred_fields,
                     disagreement=disagreement,
+                    can_recheck_ax=can_recheck_ax,
                     external_process=node.external_process,
                     value_matches_placeholder=val_is_placeholder,
                     redacted=redacted,
@@ -748,12 +773,19 @@ def build_snapshot(
         warnings.append("sparse_ax_tree_vision_fallback")
 
     # Build compact visible list (Item 11): suppress duplicate child text without dropping actionable parent
+    # and filter individual software keyboard keys unless explicitly requested.
     by_ref = {c.ref: c for c in controls}
+    has_non_key_controls = any(
+        c.role not in ("application", "key") and c.visible is not False and c.visible_bounds is not None
+        for c in controls
+    )
     compact_refs: list[str] = []
     for c in controls:
         if c.role == "application":
             continue
         if c.visible is False or c.visible_bounds is None:
+            continue
+        if not include_keyboard_keys and has_non_key_controls and c.role == "key":
             continue
         # Drop pure decorative containers with no text, identifier, or actionable traits
         if not c.actionable and not c.label and not c.value and not c.identifier and not c.placeholder:

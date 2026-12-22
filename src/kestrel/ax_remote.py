@@ -989,11 +989,104 @@ class RemoteAXClient:
         self.input_generation = 0
         self.last_input_ns = 0
         self.unsolicited_count = 0
+        self._subscription_task: asyncio.Task | None = None
+        self.notification_count = 0
+        self.last_notification_ns = 0
         self.cleanup: dict[str, Any] = {"subscriptionStop": "not-started", "connectionClosed": False}
 
     @property
     def connected(self) -> bool:
         return self._dtx is not None and self._fatal is None
+
+    @property
+    def subscription_active(self) -> bool:
+        return self._subscription_task is not None and not self._subscription_task.done()
+
+    async def stop_subscription(self) -> None:
+        task, self._subscription_task = self._subscription_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def start_subscription(
+        self,
+        on_snapshot,
+        *,
+        geometry: ScreenGeometry | None = None,
+        include_offscreen: bool = False,
+    ) -> asyncio.Task:
+        """Continuously drain subscribed AX tree dumps and push fresh trees to `on_snapshot`."""
+        if self._queue is None or not self.connected:
+            raise RemoteAXError("disconnected", "RemoteAXClient must be connected before starting subscription")
+        if self.subscription_active:
+            assert self._subscription_task is not None
+            return self._subscription_task
+
+        async def _pump() -> None:
+            pending_initial: RawDump | None = None
+            pending_in_gen: int = self.input_generation
+            while self.connected and self._queue is not None:
+                raw = await self._queue.get()
+                if self._fatal or not raw:
+                    break
+                try:
+                    envelope = decode_archive(raw)
+                except AXArchiveError:
+                    self.unsolicited_count += 1
+                    continue
+                dump = parse_tree_dump_envelope(envelope)
+                if dump is None:
+                    self.unsolicited_count += 1
+                    continue
+                now_ns = time.monotonic_ns()
+                if dump.kind == "initial" and dump.applications and dump.attrs:
+                    pending_initial = dump
+                    pending_in_gen = self.input_generation
+                    self.generation += 1
+                    self.notification_count += 1
+                    self.last_notification_ns = now_ns
+                    tree = build_tree_from_dump(
+                        dump,
+                        mode="subscribed_initial",
+                        generation=self.generation,
+                        input_generation=pending_in_gen,
+                        requested_ns=now_ns,
+                        arrived_ns=now_ns,
+                        latency_ms=0.0,
+                        display_geometry=geometry.to_dict() if geometry is not None else None,
+                        device_api_version=self.device_api_version,
+                        include_offscreen=include_offscreen,
+                    )
+                    res = on_snapshot(tree)
+                    if asyncio.iscoroutine(res):
+                        await res
+                elif dump.kind == "additional" and pending_initial is not None:
+                    if self.input_generation == pending_in_gen and pending_initial.same_elements(dump):
+                        merged = pending_initial.absorb(dump)
+                        pending_initial = None
+                        self.generation += 1
+                        self.notification_count += 1
+                        self.last_notification_ns = now_ns
+                        tree = build_tree_from_dump(
+                            merged,
+                            mode="subscribed_full",
+                            generation=self.generation,
+                            input_generation=pending_in_gen,
+                            requested_ns=now_ns,
+                            arrived_ns=now_ns,
+                            latency_ms=0.0,
+                            display_geometry=geometry.to_dict() if geometry is not None else None,
+                            device_api_version=self.device_api_version,
+                            include_offscreen=include_offscreen,
+                        )
+                        res = on_snapshot(tree)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    else:
+                        self.unsolicited_count += 1
+
+        self._subscription_task = asyncio.create_task(_pump())
+        return self._subscription_task
 
     def mark_input(self) -> None:
         """Advance input generation so any in-flight or prior dump is treated as stale."""
@@ -1012,7 +1105,8 @@ class RemoteAXClient:
         if self._dtx is not None:
             return self.device_api_version
 
-        services = getattr(self.rsd, "peer_info", {}).get("Services", {})
+        peer = getattr(self.rsd, "peer_info", None)
+        services = peer.get("Services", {}) if isinstance(peer, dict) else {}
         desc = services.get(REMOTE_AX_SERVICE) if isinstance(services, dict) else None
         if not isinstance(desc, dict) or not str(desc.get("Port", "")).isdigit():
             raise RemoteAXError("missing", f"{REMOTE_AX_SERVICE} is not advertised on this connection")
@@ -1086,6 +1180,7 @@ class RemoteAXClient:
             raise RemoteAXError("unsupported", f"Failed to initialize {REMOTE_AX_SERVICE}: {exc}") from exc
 
     async def close(self) -> None:
+        await self.stop_subscription()
         dtx, conn = self._dtx, self._conn
         self._dtx = None
         self._conn = None
@@ -1160,6 +1255,9 @@ class RemoteAXClient:
                             raise RemoteAXError("malformed", "AX unsolicited notification budget exceeded")
                         continue
                     err = fields.get("error")
+                    if request_type == 6 and err == 8:
+                        # A point may have no accessible hit even on a populated screen.
+                        raise RemoteAXError("no_ax_hit", "No AX element at the probe point")
                     if err not in (None, 0):
                         raise RemoteAXError("refused", f"AX request type={request_type} error={err}")
                     if request_type == 2 and attribute_type:

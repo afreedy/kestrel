@@ -11,6 +11,7 @@ from . import recipes as recipe_store
 from .keyboard_hid import prefer_paste, sensitive_field
 from .approval import ApprovalRequirement, ApprovalError, ApprovalManager, classify_action, strip_untrusted_authorization
 from .consent import ClientApproval, confirm_on_mac, configured_without_prompts
+from . import adoption
 from .config import BUILD, VERSION, build_id
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
 from .guidance import START, GUIDE, POLICIES, TIPS
@@ -51,6 +52,10 @@ EXAMPLES = {
     "draft_in_reviewed_chat": {"op": "type", "label": "Message", "guard": "Sam", "text": "Hello"},
     "check_existing_draft": {"op": "prepare_message", "frame": "latest-frame", "recipient": "Sam",
                              "text": "Hello", "field_box": [60, 700, 260, 740], "x": 330, "y": 720},
+    "turn_off_alarms": {"op": "set_all", "scope": "Clock.Alarms", "target": {"role": "switch", "checked": True},
+                        "desired": {"checked": False}, "max_actions": 30, "stop_on_ambiguity": True},
+    "verified_control_goal": {"op": "goal", "target": {"role": "switch", "label": "6:00 AM"},
+                              "precondition": {"checked": True}, "postcondition": {"checked": False}},
 }
 
 output_lock = threading.Lock()
@@ -78,10 +83,21 @@ def interruptible(args: dict) -> bool:
         "wait_for",
         "routine",
         "batch",
+        "goal",
+        "set_all",
         "sample",
         "observe",
         "swipe",
     )
+
+
+TYPING_RECOVERY = {
+    "clipboard_permission_required": "This text needs paste because it has line breaks or non-ASCII characters. "
+                                     "Nothing was typed. Drop clipboard=false or get clipboard permission, "
+                                     "or type plain ASCII on one line.",
+    "text_entry_unsupported": "Paste takes up to 256 characters on one line, or 1000 with multiline=true. "
+                              "Nothing was typed. Split the text into smaller entries.",
+}
 
 
 class MCPServer:
@@ -102,6 +118,9 @@ class MCPServer:
             lambda msg: protocol_print(json.dumps(msg), flush=True)
         ) if client_approval else None
         self.confirm = self.client_approval or confirm
+        self.client_name = None
+        # Only the stdio server records adoption, so tests and embedders never touch the owner's log.
+        self.record_adoption = False
         self.policy = ("client" if client_approval else "none" if confirm is configured_without_prompts
                        else "mac" if confirm is confirm_on_mac else "external")
         self.worker = worker or Worker(on_progress=self._send_progress)
@@ -188,18 +207,22 @@ class MCPServer:
         """Choose input after binding variables. Clipboard permission lasts one call."""
         paste = []
         for step in args.get("steps", [args]):
-            if step.get("op") != "type":
+            is_type_goal = step.get("op") == "goal" and step.get("goal_action") == "type"
+            if step.get("op") != "type" and not is_type_goal:
                 continue
-            if any(sensitive_field(step.get(k)) for k in ("label", "near", "guard")):
+            target = step.get("target") if is_type_goal and isinstance(step.get("target"), dict) else step
+            if any(sensitive_field(target.get(k)) for k in ("label", "exact_label", "near", "guard")):
                 return "handoff_required"
             value = step["text"]
+            # HID keys cover one line of US ASCII. Line breaks and other characters need paste.
+            needs_paste = not value.isascii() or "\n" in value
             if step.get("clipboard") is False or not prefer_paste(value):
-                if not value.isascii():
+                if needs_paste:
                     return "clipboard_permission_required"
                 step.pop("clipboard", None)
                 continue
             if self.confirm is None:
-                if not value.isascii() or step.get("clipboard"):
+                if needs_paste or step.get("clipboard"):
                     return "clipboard_permission_required"
                 continue
             paste.append(step)
@@ -350,7 +373,10 @@ class MCPServer:
 
             error = self._authorize_typing(args)
             if error:
-                return result_content({"error": error, "executed": False})
+                reply = {"error": error, "executed": False}
+                if error in TYPING_RECOVERY:
+                    reply["recovery"] = TYPING_RECOVERY[error]
+                return result_content(reply)
             if "_marker" in args and not marker.exists():
                 return result_content({"error": "interrupted", "executed": False})
             close_after = bool(args.get("close"))
@@ -396,6 +422,8 @@ class MCPServer:
             self.last_frame_id = self.last_session_id = None
             self.approvals.revoke_all("session_closed")
         self._learn(agent_op, planned, data)
+        if self.record_adoption:
+            adoption.record(args, data, client=self.client_name)
         if data.get("closed") and data.get("error"):
             data["recoverable"] = False
             data["recovery"] = "Session closed. Observe again before replanning. Do not replay."
@@ -425,6 +453,13 @@ class MCPServer:
                     "no_unique_exact_fallback": "Choose a unique exact label or narrow the region.",
                     "target_not_found": "No line matched the label. detail.closest lists near spellings on this frame.",
                     "frame_too_old": "The screen changed while checks ran. Inspect this fresh frame and replan.",
+                    **TYPING_RECOVERY,
+                    "requires_video_keyboard_or_drag": "Still capture cannot type or drag. Switch this session with "
+                                                       "observe(capture=video), then run only the unfinished steps.",
+                    "source_disagreement": "The image and accessibility tree still disagree after a fresh frame. "
+                                           "Observe again before choosing a target.",
+                    "uncertain_touch_unreconciled": "An earlier input had an uncertain outcome. Observe, check whether "
+                                                    "it took effect, then replan. Never replay it blindly.",
                 }.get(data["error"], data.get("recovery", "Inspect the current frame before replanning."))
             self.last_failure.clear()
             self.last_failure.update(
@@ -444,7 +479,7 @@ class MCPServer:
                 }
             )
         # Keep the decision and next action visible even to clients truncating OCR output.
-        first = ("error", "executed", "verified", "uncertain", "frame", "recovery", "detail", "next_after_review")
+        first = ("error", "executed", "verified", "uncertain", "routed", "frame", "recovery", "detail", "next_after_review")
         data = {**{k: data[k] for k in first if k in data}, **data}
         images = data.pop("previews", [])
         if "crop" in data:
@@ -499,6 +534,8 @@ class MCPServer:
         params = msg.get("params") or {}
 
         if method == "initialize":
+            info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            self.client_name = info.get("name") if isinstance(info.get("name"), str) else None
             if self.client_approval:
                 self.client_approval.negotiate(params)
             return {
@@ -540,6 +577,7 @@ class MCPServer:
         }
 
     def serve(self, stdin=None) -> None:
+        self.record_adoption = True
         source = stdin if stdin is not None else sys.stdin
         # Keep reading cancellations while the execution thread waits for the phone.
         incoming = queue.SimpleQueue()

@@ -1,5 +1,9 @@
 """Behavioral tests for protocol v1.0, live preview streaming, instant Stop, and engine approvals."""
 
+import os
+
+os.environ.setdefault("KESTREL_ADOPTION_LOG", "0")  # serve() must not write to the owner's adoption log
+
 import io
 import json
 import os

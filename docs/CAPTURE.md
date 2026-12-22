@@ -1,6 +1,6 @@
 # Capture modes
 
-Kestrel can see the iPhone screen in two ways. Pick the mode when you open a session, because `capture` applies to the whole session. To switch, close the session and start a fresh one with the other value.
+Kestrel can see the iPhone screen in two ways. The first call picks the mode. To change it, pass the other `capture` value on a later call, usually `{"op":"observe","capture":"still"}`. Kestrel switches the open session in place and reports `capture_switched`. If the transport cannot switch live, Kestrel closes and reopens the session for that observe.
 
 | | Mirror video (default) | Still |
 | --- | --- | --- |
@@ -20,13 +20,14 @@ Use **Still** when the task needs the camera or microphone, or a call:
 
 - Taking a photo or video in Camera, or opening a camera screen in another app (Instagram, Snapchat, TikTok, WhatsApp, scanners).
 - Recording audio in Voice Memos, sending voice notes, or anything that listens (Shazam, dictation inside an app).
-- Checking media playback. Close any live session, then use `sample` in a fresh still session.
+- Checking media playback. Switch to still, then use `sample`.
 - Any task during a phone or FaceTime call.
 
-If one task needs both, run the fast part in Mirror, close the session, and open a new still session for the camera or microphone part. Close the still session when done so the next task gets the default again.
+If one task needs both, start in Mirror for navigation and typing, then switch the same session to still for the camera or microphone part. Still cannot type or drag, so switch back with `"capture":"video"` before more typing. A closed session reopens in Mirror by default.
 
 ```json
-{"op":"batch","capture":"still","steps":[{"op":"launch","app":"Camera"},{"op":"wait_for","expect":"PHOTO","wait_ms":3000}]}
+{"op":"observe","capture":"still"}
+{"op":"batch","steps":[{"op":"launch","app":"Camera"},{"op":"wait_for","expect":"PHOTO","wait_ms":3000}]}
 ```
 
 A live viewfinder changes between frames, so a coordinate tap guarded by an older frame can return `guard_changed` with no input sent. Take the shutter tap from the newest frame, or press a volume button, which works as the shutter and needs no screen position.

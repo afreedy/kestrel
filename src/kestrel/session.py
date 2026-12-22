@@ -19,7 +19,7 @@ import threading
 from pymobiledevice3.remote.core_device.hid_service import KEYBOARD_ATTACH_SETTLE_SECONDS
 
 from . import actions, feeds, plans, readback, screen as ocr, visual_check, workflow
-from .keyboard_hid import sensitive_field
+from .keyboard_hid import hid_typeable, pasteable, sensitive_field
 from .bridge import (
     AppServiceService,
     DeviceInfoService,
@@ -58,14 +58,17 @@ from .targeting import (
 )
 from .snapshot import (
     RefRegistry,
+    ScreenSnapshot,
     build_snapshot,
     crop_control_jpeg,
     format_snapshot_view,
 )
 from .execution import (
     ActionReceipt,
+    CaptureModeManager,
     FastPathPolicy,
     IsolatedAXReader,
+    LiveAXManager,
     LoopGuard,
     RevalidationCache,
     ScrollTracker,
@@ -73,6 +76,13 @@ from .execution import (
     evaluate_semantic_expect,
     plan_text_entry,
 )
+from .action_router import ActionRouter
+from .goal_executor import GoalExecutor
+from .guards import PreconditionGuard
+from .recovery import RecoveryEngine
+from .route_memory import RouteMemory, compute_screen_key
+from .verifier import TypedCondition, VerificationResult, VerifyRouter, parse_checked_state
+from .world_model import WorldModel
 from .video import Frame, Video
 from .wireless import (
     WirelessUnavailable,
@@ -110,6 +120,92 @@ def paired_device() -> str:
         return _paired_device()
     except LookupError as exc:
         raise Refused("Missing paired iPhone identity") from exc
+
+
+def _same_control(snapshot, ctrl):
+    """Find `ctrl` again on a later snapshot by AX identity, else by role, label and position."""
+    if snapshot is None or ctrl is None:
+        return None
+    key = getattr(getattr(ctrl, "ax_node", None), "key", None)
+    if key is not None:
+        for c in snapshot.controls:
+            if getattr(getattr(c, "ax_node", None), "key", None) == key:
+                return c
+    center = ctrl.center
+    for c in snapshot.controls:
+        if c.role != ctrl.role or c.label != ctrl.label or c.center is None or center is None:
+            continue
+        if abs(c.center[0] - center[0]) <= 24 and abs(c.center[1] - center[1]) <= 24:
+            return c
+    return None
+
+
+# Worker envelope fields have already been consumed by the transport and
+# cancellation checks. Never ignore unknown keys or approval/verification data.
+ROUTING_METADATA = frozenset({"_marker", "_build", "_progress", "close", "capture"})
+
+# Keys a plain label tap or type may carry and still be routed through the AX world model.
+# Anything else (coordinates, near, strict, conditions, visual checks) keeps the OCR path.
+AUTO_ROUTE_KEYS = frozenset({
+    "op", "label", "region", "text", "clipboard", "multiline", "mode", "expect", "frame",
+    "guard", "wait_ms", "_menu_label", "_anticipated",
+})
+
+
+COORD_ROUTE_KEYS = frozenset({"op", "x", "y", "frame", "expect", "guard", "wait_ms"})
+
+
+def _control_at(snapshot, point):
+    """Smallest actionable AX control containing `point`, or None if none or tied."""
+    x, y = point
+    hits = []
+    for c in snapshot.controls:
+        box = c.visible_bounds
+        if box is None or c.role == "application" or c.source not in ("ax", "fused") or not c.actionable:
+            continue
+        if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+            hits.append(((box[2] - box[0]) * (box[3] - box[1]), c))
+    if not hits:
+        return None
+    hits.sort(key=lambda h: h[0])
+    if len(hits) > 1 and hits[1][0] == hits[0][0] and hits[1][1].visible_bounds == hits[0][1].visible_bounds:
+        return None
+    return hits[0][1]
+
+
+def _has_ax_controls(snapshot):
+    return "ax" in snapshot.sources_used and any(
+        c.source in ("ax", "fused") and c.role != "application" for c in snapshot.controls
+    )
+
+
+_EDITABLE_ROLES = ("text_field", "text_area", "search_field", "secure_text_field")
+
+
+def _unique_hint(screen, label, region):
+    lines = [line for line in getattr(screen, "lines", ())
+             if line.text.strip().casefold() == label.strip().casefold()
+             and (region is None or line.inside(region))]
+    if len(lines) != 1 or (lines[0].confidence is not None and lines[0].confidence < 0.8):
+        return None
+    return lines[0]
+
+
+def _field_for_hint(snapshot, screen, label, region):
+    """Bind one exact visible hint to one empty, unlabeled editable control."""
+    hint = _unique_hint(screen, label, region)
+    if hint is None:
+        return None
+    hits = [c for c in snapshot.controls if c.visible_bounds and hint.inside(c.visible_bounds)
+            and c.role in _EDITABLE_ROLES]
+    if len(hits) != 1:
+        return None
+    field = hits[0]
+    if (field.source != "fused" or field.secure or field.disagreement or field.label
+            or field.external_process or not field.actionable or field.visible is False
+            or (field.value and not field.value_matches_placeholder)):
+        return None
+    return field
 
 
 def safe_error(exc):
@@ -240,14 +336,17 @@ async def open_phone(serial, still, *, on_frame=None):
             else:
                 capture_cm = wifi_video(rsd, geometry=geometry, on_frame=on_frame)
             touch = nullcontext(StillTouch(rsd)) if still else UniversalHIDServiceService(rsd)
+            capture_stack = AsyncExitStack()
+            await stack.enter_async_context(capture_stack)
 
             async def input_side():
-                apps, hid = await enter_all(stack, AppServiceService(rsd), touch)
+                apps = await stack.enter_async_context(AppServiceService(rsd))
+                hid = await capture_stack.enter_async_context(touch)
                 keyboard = None if still else await hid.create_keyboard_service()
                 return apps, hid, keyboard, time.monotonic()
 
             video_side, inputs = await asyncio.gather(
-                enter_all(stack, capture_cm), input_side(), return_exceptions=True
+                enter_all(capture_stack, capture_cm), input_side(), return_exceptions=True
             )
             for item in (video_side, inputs):
                 if isinstance(item, BaseException):
@@ -267,6 +366,46 @@ async def open_phone(serial, still, *, on_frame=None):
                 if keyboard is not None:
                     b.keyboard = keyboard
                     b.keyboard_ready_at = attached + max(0, KEYBOARD_SETTLE_S - KEYBOARD_ATTACH_SETTLE_SECONDS)
+
+                active_capture_stack = capture_stack
+                active_still = still
+
+                async def _release_capture() -> None:
+                    nonlocal active_capture_stack
+                    await active_capture_stack.aclose()
+                    active_capture_stack = AsyncExitStack()
+                    await stack.enter_async_context(active_capture_stack)
+
+                async def _open_capture(target_mode: str) -> str:
+                    nonlocal active_still
+                    want_still = target_mode == "still"
+                    new_cm = (
+                        still_session(rsd, geometry=geometry, on_frame=on_frame)
+                        if want_still
+                        else (
+                            usb_video(rsd, geometry=geometry, on_frame=on_frame)
+                            if route == "usb"
+                            else wifi_video(rsd, geometry=geometry, on_frame=on_frame)
+                        )
+                    )
+                    new_touch = nullcontext(StillTouch(rsd)) if want_still else UniversalHIDServiceService(rsd)
+                    new_source, new_hid = await enter_all(active_capture_stack, new_cm, new_touch)
+                    new_surface = None if want_still else await new_hid.active_touchscreen_service_id()
+                    new_keyboard = None if want_still else await new_hid.create_keyboard_service()
+                    b.video = new_source
+                    b.hid = new_hid
+                    b.surface = new_surface
+                    b.keyboard = new_keyboard
+                    b.keyboard_ready_at = (
+                        time.monotonic() + max(0, KEYBOARD_SETTLE_S - KEYBOARD_ATTACH_SETTLE_SECONDS)
+                        if new_keyboard is not None
+                        else None
+                    )
+                    active_still = want_still
+                    return "still" if active_still else "video"
+
+                b._release_capture = _release_capture
+                b._open_capture = _open_capture
                 STARTUP["capture_ms"] = _since(t)
                 STARTUP["open_ms"] = _since(t0)
                 yield route, b
@@ -550,19 +689,182 @@ class Session:
         self.cover_open = False
         self.refs = RefRegistry()
         self.ax_reader = IsolatedAXReader()
+        self.live_ax = LiveAXManager(self.ax_reader)
         self.fast_path = FastPathPolicy()
         self.reval_cache = RevalidationCache()
         self.scroll_tracker = ScrollTracker(self.geometry)
         self.loop_guard = LoopGuard()
         self.input_guard = SingleInputDriverGuard("hid")
         self._input_generation = 0
+        self.world = WorldModel(self.geometry)
+        self.verifier = VerifyRouter()
+        self.guard = PreconditionGuard(self.verifier)
+        self.recovery = RecoveryEngine(
+            self.verifier, input_guard=self.input_guard, loop_guard=self.loop_guard
+        )
+        self.route_memory = RouteMemory()
+        self.action_router = ActionRouter(device=self.device, input_guard=self.input_guard)
+        self.goal_executor = GoalExecutor(
+            world=self.world,
+            guard=self.guard,
+            router=self.action_router,
+            verifier=self.verifier,
+            recovery=self.recovery,
+            route_memory=self.route_memory,
+            loop_guard=self.loop_guard,
+            scroll_tracker=self.scroll_tracker,
+            refs=self.refs,
+        )
+        initial_mode = "still" if getattr(getattr(self.device, "video", None), "still", False) is True else "video"
+        self.capture_manager = CaptureModeManager(initial_mode)
+        self._live_ax_start_task: asyncio.Task | None = None
+        self._route_note: str | None = None
+
+    def start_live_ax(self, *, transport: str = "unknown") -> None:
+        """Start AX notifications alongside capture so the first read can use a fresh push."""
+        if os.getenv("KESTREL_LIVE_AX", "1") == "0":
+            return
+        rsd = getattr(getattr(self.device, "info", None), "rsd", None)
+        if rsd is None or self.live_ax.subscription_active:
+            return
+        if self._live_ax_start_task is not None and not self._live_ax_start_task.done():
+            return
+        self._live_ax_start_task = asyncio.create_task(
+            self.live_ax.start(rsd, self.world, transport=transport, geometry=self.geometry)
+        )
 
     async def aclose(self):
-        await self.ax_reader.retire()
+        task, self._live_ax_start_task = self._live_ax_start_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await self.live_ax.stop()
         self.refs.invalidate()
         self.reval_cache.invalidate("session_closed")
 
-    async def _build_structured_snapshot(self, screen, *, ax_hint=None, view="elements", transport="unknown"):
+    def _note_input_dispatched(self, reason: str = "input") -> int:
+        gen = self.world.advance_input_generation(reason)
+        self._input_generation = gen
+        self.live_ax.mark_input()
+        return gen
+
+    def _sync_goal_input(self) -> None:
+        """Sync session and live AX counters after GoalExecutor advances world.input_generation."""
+        self._input_generation = self.world.input_generation
+        self.live_ax.mark_input()
+
+    async def switch_capture_mode(self, target_mode: str) -> dict:
+        """Switch between Mirror video and still capture inside a live session without tearing down the tunnel."""
+        if target_mode not in ("video", "still"):
+            raise Refused(f"Unsupported capture mode: {target_mode}")
+        if target_mode == self.capture_manager.current_mode:
+            return {"switched": False, "mode": target_mode}
+        release = getattr(self.device, "_release_capture", None)
+        opener = getattr(self.device, "_open_capture", None)
+        if release is None or opener is None:
+            raise Refused("Close the current capture session before switching modes")
+
+        async def _refresh_after_switch():
+            screen = await asyncio.to_thread(self.device.video.screen)
+            self.previous = screen
+            self.token = secrets.token_hex(8)
+            self.world.ingest_frame(
+                screen,
+                frame_id=self.token,
+                capture_mode=target_mode,  # type: ignore[arg-type]
+                rebuild_snapshot=True,
+            )
+            return screen
+
+        info = await self.capture_manager.switch_mode(
+            target_mode,  # type: ignore[arg-type]
+            release_stream=release,
+            open_mode=opener,
+            refresh_screen=_refresh_after_switch,
+        )
+        self.reval_cache.invalidate("capture_mode_switched")
+        return info
+
+    async def _refresh_world(
+        self,
+        need_ocr: bool = False,
+        *,
+        ax_hint: str | None = None,
+        transport: str = "unknown",
+    ) -> ScreenSnapshot:
+        """Refresh WorldModel using live AX subscription (or polling) + latest visual frame."""
+        b = self.device
+        geom = self.geometry
+        rsd = getattr(getattr(b, "info", None), "rsd", None)
+
+        # Consult RouteMemory: skip AX probes on screens already proven to have no AX coverage
+        skip_ax_by_route = False
+        if ax_hint is None and self.world.snapshot is not None:
+            bundle_id = self.world.snapshot.app.get("bundle_id") or self.last_launch
+            hint = self.route_memory.lookup(bundle_id, compute_screen_key(self.world.snapshot))
+            if hint is not None and hint.ax_coverage == "none" and hint.successes >= 1:
+                skip_ax_by_route = True
+
+        ax_tree = None
+        if rsd is not None and ax_hint != "off" and not skip_ax_by_route:
+            mode = "dump" if ax_hint == "dump" else "snapshot"
+            ax_tree, _ = await self.live_ax.get_fresh_tree(
+                rsd,
+                self.world,
+                transport=transport,
+                geometry=geom,
+                mode=mode,
+            )
+
+        # Capturing a frame does NOT force OCR when AX already covers the screen and OCR wasn't requested.
+        ax_covers_screen = ax_tree is not None and len(ax_tree.nodes) > 3 and not ax_tree.truncated
+        frame_id = self.token or secrets.token_hex(8)
+        screen = None
+        raw_frame_getter = (
+            b.video.latest_frame
+            if hasattr(b.video, "latest_frame") and callable(b.video.latest_frame)
+            else (b.video.frame if hasattr(b.video, "frame") and callable(b.video.frame) else None)
+        )
+        if not need_ocr and ax_covers_screen and raw_frame_getter is not None:
+            raw_frame = await asyncio.to_thread(raw_frame_getter)
+            self.world.ingest_frame(
+                raw_frame,
+                frame_id=frame_id,
+                capture_mode=self.capture_manager.current_mode,
+                ocr_ran=False,
+                rebuild_snapshot=False,
+            )
+        else:
+            screen = await asyncio.to_thread(b.video.screen)
+
+        snap = build_snapshot(
+            observation_seq=self.refs.next_seq(),
+            input_generation=self._input_generation,
+            frame_id=frame_id,
+            geometry=geom,
+            ax_tree=ax_tree,
+            screen=screen,
+            expected_bundle=self.last_launch,
+        )
+        self.refs.record(snap)
+        self.world.set_expected_bundle(self.last_launch)
+        self.world.ingest_snapshot(
+            snap,
+            ax_tree=ax_tree,
+            screen=screen,
+            capture_mode=self.capture_manager.current_mode,
+        )
+        self.reval_cache.sync_context(
+            app_bundle=snap.app.get("bundle_id"),
+            modal_state=snap.modal_state,
+            geometry=snap.geometry,
+            input_generation=self._input_generation,
+        )
+        return snap
+
+    async def _build_structured_snapshot(
+        self, screen, *, ax_hint=None, view="elements", transport="unknown", after_ns=None,
+    ):
         decision = self.fast_path.decide(
             op="observe",
             view=view,
@@ -574,10 +876,12 @@ class Session:
         rsd = getattr(getattr(self.device, "info", None), "rsd", None)
         if decision.read_ax and rsd is not None:
             mode = "dump" if decision.mode == "subscribed_dump" else "snapshot"
-            ax_tree, ax_fallback_code = await self.ax_reader.read_snapshot(
+            ax_tree, ax_fallback_code = await self.live_ax.get_fresh_tree(
                 rsd,
+                self.world,
                 transport=transport,
                 geometry=self.geometry,
+                after_ns=after_ns,
                 mode=mode,
             )
         snap = build_snapshot(
@@ -590,6 +894,13 @@ class Session:
             expected_bundle=self.last_launch,
         )
         self.refs.record(snap)
+        self.world.set_expected_bundle(self.last_launch)
+        self.world.ingest_snapshot(
+            snap,
+            ax_tree=ax_tree,
+            screen=screen,
+            capture_mode=self.capture_manager.current_mode,
+        )
         self.reval_cache.sync_context(
             app_bundle=snap.app.get("bundle_id"),
             modal_state=snap.modal_state,
@@ -638,6 +949,132 @@ class Session:
         if self._deadline is None:
             return default
         return max(0.15, min(default, self._deadline - time.monotonic()))
+
+    async def _next_screen(self, since_ns, timeout):
+        video = self.device.video
+        if getattr(video, "still", False) is True:
+            return await asyncio.to_thread(video.screen, since_ns)
+        return await asyncio.to_thread(video.screen, since_ns, timeout)
+
+    async def _wait_screen(self, screen, check, timeout_s):
+        """Return the first screen passing `check` within `timeout_s`, else the newest seen."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while not check(screen) and time.monotonic() < deadline:
+            since = getattr(screen, "arrived_ns", None) or time.monotonic_ns()
+            try:
+                screen = await self._next_screen(since, max(0.05, deadline - time.monotonic()))
+            except TimeoutError:
+                break
+        return screen
+
+    async def _auto_route(self, a):
+        """Route a plain label tap or type through the AX world model when one AX control matches.
+
+        Returns `(args, note)`. `note` is "ax" when routed, "ocr:<reason>" when it stays on the
+        OCR path, or None when routing does not apply. Routing never widens what the OCR path
+        allows: consequential or sensitive labels, still capture and unusual arguments stay put.
+        """
+        if a.get("op") not in ("tap", "type") or plans.semantic_target(a):
+            return a, None
+        coord = a["op"] == "tap" and "x" in a and "y" in a and not a.get("label")
+        if not coord and not a.get("label"):
+            return a, None
+        if os.getenv("KESTREL_AUTO_AX", "1") == "0":
+            return a, "ocr:disabled"
+        if set(a) - ROUTING_METADATA - (COORD_ROUTE_KEYS if coord else AUTO_ROUTE_KEYS):
+            return a, "ocr:args"
+        label = a.get("label")
+        if label and (needs_review(label) or sensitive_field(label)):
+            return a, "ocr:review_label"
+        if coord:
+            point = (a["x"], a["y"])
+            # Coordinates were chosen on a frame. Only route when that frame is the latest one,
+            # and keep the OCR path's refusal to tap near review text.
+            if self.previous is None or (a.get("frame") and a["frame"] != self.token):
+                return a, "ocr:stale_frame"
+            if any(needs_review(l.text) for l in overlapping_lines(self.previous, point, pad=8)):
+                return a, "ocr:review_label"
+        b = self.device
+        if getattr(b.video, "still", False) is True:
+            return a, "ocr:still_capture"
+        if getattr(getattr(b, "info", None), "rsd", None) is None:
+            return a, "ocr:no_ax"
+        geom = self.geometry
+        snap, ax_error = self.refs.latest, None
+        # A vision-only observation or an empty transition is not evidence that an
+        # entire app lacks accessibility. Never carry it across screens.
+        arrived = (snap.timestamps.get("ax_arrived_ns") if snap else None) or 0
+        if (snap is None or snap.input_generation != self._input_generation
+                or not _has_ax_controls(snap)
+                or time.monotonic_ns() - arrived > self.live_ax.stale_subscription_ms * 1e6):
+            screen = await asyncio.to_thread(b.video.screen)
+            snap, ax_error = await self._build_structured_snapshot(screen, view="elements")
+        if not _has_ax_controls(snap):
+            if ax_error:
+                return a, "ocr:ax_unavailable"
+            return a, "ocr:no_ax_controls"
+        if coord:
+            ctrl = _control_at(snap, point)
+            if ctrl is None:
+                return a, "ocr:no_control_at_point"
+            if ctrl.disagreement and not ctrl.can_recheck_ax:
+                return a, "ocr:source_disagreement"
+            if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
+                return a, "ocr:review_label"
+            routed = {k: v for k, v in a.items() if k not in ("x", "y", "frame")}
+            # Tap the agent's exact point. A row's center can do something different from its checkbox.
+            routed.update(ref=ctrl.ref, _auto_routed=True, _tap_point=point, _frame_guard=True)
+            return routed, "ax"
+        region = parse_region(a.get("region"), geometry=geom)
+        query = SemanticQuery(exact_label=label, region=region)
+        for attempt in range(2):
+            res = resolve_semantic_target(
+                query, snap, registry=self.refs, geometry=geom,
+                live_tap=a["op"] == "tap", match_row_title=a["op"] == "tap",
+            )
+            if a["op"] != "type":
+                break
+            if isinstance(res, SemanticMiss):
+                if res.reason != "target_not_found":
+                    break
+            elif res.control.source in ("ax", "fused") and res.control.role in _EDITABLE_ROLES:
+                break
+
+            # A chat or feed can have a large, truncated explicit tree. Its
+            # visible composer may exist only in the subscription's compact tree.
+            field = _field_for_hint(snap, self.world.latest_screen, label, region)
+            if field is not None:
+                routed = {k: v for k, v in a.items() if k not in ("label", "frame", "_menu_label", "_anticipated")}
+                routed.update(ref=field.ref, _auto_routed=True, _visual_hint=label)
+                return routed, "ax"
+            if attempt or self.stop_reason():
+                break
+            screen = await asyncio.to_thread(b.video.screen)
+            if _unique_hint(screen, label, region) is None:
+                break
+            prior_bundle = snap.app.get("bundle_id")
+            snap, ax_error = await self._build_structured_snapshot(
+                screen, ax_hint="dump", after_ns=snap.timestamps.get("ax_arrived_ns") or 0,
+            )
+            if ax_error or not _has_ax_controls(snap):
+                return a, "ocr:ax_unavailable" if ax_error else "ocr:no_ax_controls"
+            if prior_bundle and snap.app.get("bundle_id") != prior_bundle:
+                return a, "ocr:source_disagreement"
+        if isinstance(res, SemanticMiss):
+            return a, f"ocr:{res.reason}"
+        ctrl = res.control
+        if ctrl.source not in ("ax", "fused"):
+            return a, "ocr:vision_only"
+        if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
+            return a, "ocr:review_label"
+        if a["op"] == "type" and ctrl.role not in _EDITABLE_ROLES:
+            return a, "ocr:not_editable"
+        if a["op"] == "type" and ctrl.value and not ctrl.value_matches_placeholder:
+            # The OCR path types at the cursor. The semantic path refuses to replace text.
+            return a, "ocr:field_has_value"
+        routed = {k: v for k, v in a.items() if k not in ("label", "frame", "_menu_label", "_anticipated")}
+        routed.update(ref=ctrl.ref, _auto_routed=True)
+        return routed, "ax"
 
     async def snapshot(self, screen, start, timing=None, *, frame_id=None):
         t = time.monotonic()
@@ -1001,6 +1438,17 @@ class Session:
         return data
 
     async def run(self, a):
+        self._route_note = None
+        data = await self._run_op(a)
+        if self._route_note and isinstance(data, dict):
+            data["routed"] = self._route_note
+        # A pending uncertain touch blocks new input until a fresh observation. An explicit observe
+        # that returned a screen is that observation, so the agent can replan from it.
+        if a.get("op") == "observe" and not data.get("error") and data.get("frame"):
+            self.input_guard.reconcile_after_observation()
+        return data
+
+    async def _run_op(self, a):
         a = plans.checked_expectation(a)
         if wants_cjk(a):
             ocr.use_cjk()
@@ -1013,6 +1461,11 @@ class Session:
         self._stages = {}
         if isinstance(b.video, Video):
             b.video.wake()
+        if op in ("tap", "type", "swipe", "control", "launch", "goal", "set_all") and self.input_guard.uncertain_touch_pending:
+            out = await self.withheld("uncertain_touch_unreconciled", start, args=a)
+            out["recovery"] = "An earlier input had an uncertain outcome. Observe, check whether it took effect, then replan."
+            out["next_call"] = {"op": "observe"}
+            return out
         b.phase = "preflight"
         proof, self.proof = self.proof, None
         pending, self.search = self.search, None
@@ -1035,7 +1488,13 @@ class Session:
         if getattr(b.video, "still", False) is True and (
             op == "type" or a.get("action") in (*actions.KEYS, "search", "paste", "drag")
         ):
-            return await self.withheld("requires_video_keyboard_or_drag", start)
+            out = await self.withheld("requires_video_keyboard_or_drag", start)
+            out["recovery"] = (
+                "Still capture cannot type or drag. Switch this session with observe(capture=video), "
+                "then run only the unfinished steps."
+            )
+            out["next_call"] = {"op": "observe", "capture": "video"}
+            return out
         if self.last_launch and op in ("control", "tap", "swipe", "inspect"):
             self.last_launch = None
         if a.get("changed") and self.previous is None:
@@ -1162,13 +1621,15 @@ class Session:
             rsd = getattr(getattr(b, "info", None), "rsd", None)
             t_obs = time.monotonic()
             if ax_hint == "only" and rsd is not None:
-                ax_tree, ax_fallback = await self.ax_reader.read_snapshot(
-                    rsd, transport="unknown", geometry=geom, mode="snapshot"
+                ax_tree, ax_fallback = await self.live_ax.get_fresh_tree(
+                    rsd, self.world, transport="unknown", geometry=geom, mode="snapshot"
                 )
                 screen = None if ax_tree is not None else await asyncio.to_thread(b.video.screen)
             elif rsd is not None and ax_hint != "off":
                 mode = "dump" if ax_hint == "dump" else "snapshot"
-                ax_task = self.ax_reader.read_snapshot(rsd, transport="unknown", geometry=geom, mode=mode)
+                ax_task = self.live_ax.get_fresh_tree(
+                    rsd, self.world, transport="unknown", geometry=geom, mode=mode
+                )
                 vis_task = asyncio.to_thread(b.video.screen)
                 (ax_tree, ax_fallback), screen = await asyncio.gather(ax_task, vis_task)
             else:
@@ -1185,6 +1646,13 @@ class Session:
                 expected_bundle=self.last_launch,
             )
             self.refs.record(struct_snap)
+            self.world.set_expected_bundle(self.last_launch)
+            self.world.ingest_snapshot(
+                struct_snap,
+                ax_tree=ax_tree,
+                screen=screen,
+                capture_mode=self.capture_manager.current_mode,
+            )
             self.reval_cache.sync_context(
                 app_bundle=struct_snap.app.get("bundle_id"),
                 modal_state=struct_snap.modal_state,
@@ -1214,11 +1682,45 @@ class Session:
             view_payload = format_snapshot_view(struct_snap, view=view_mode, previous=prev_snap)
             if ax_fallback:
                 view_payload["ax_fallback"] = ax_fallback
+            view_payload["live_ax"] = self.live_ax.telemetry()
             data.update(view_payload)
             if view_mode in ("elements", "changes_since"):
                 data.pop("jpeg", None)
             return data
 
+        if op == "set_all":
+            goal_res = await self.goal_executor.execute_set_all(
+                a,
+                refresh=self._refresh_world,
+                stop_check=self.stop_reason,
+                mark_input=self._sync_goal_input,
+            )
+            final_vis = self.world.latest_screen if hasattr(self.world.latest_screen, "lines") else await asyncio.to_thread(b.video.screen)
+            snap_data = await self.snapshot(final_vis, start)
+            return {**snap_data, **goal_res, "frame": snap_data["frame"]}
+
+        if op == "goal":
+            goal_payload = dict(a)
+            if "goal_action" in goal_payload:
+                goal_payload["action"] = goal_payload.pop("goal_action")
+            goal_res = await self.goal_executor.execute_single_goal(
+                goal_payload,
+                refresh=self._refresh_world,
+                mark_input=self._sync_goal_input,
+                allow_consequential=bool(a.get("_engine_approved")),
+            )
+            final_vis = self.world.latest_screen if hasattr(self.world.latest_screen, "lines") else await asyncio.to_thread(b.video.screen)
+            snap_data = await self.snapshot(final_vis, start)
+            return {**snap_data, **goal_res, "frame": snap_data["frame"]}
+
+        if op in ("tap", "type") and not plans.semantic_target(a):
+            try:
+                a, self._route_note = await self._auto_route(a)
+            except (TimeoutError, RuntimeError) as exc:
+                # A failed AX read never blocks the OCR path.
+                self._route_note = f"ocr:{type(exc).__name__}"
+            if self._route_note == "ocr:source_disagreement":
+                return await self.withheld("source_disagreement", start, args=a)
         if plans.semantic_target(a):
             if "frame" in a and a["frame"] != self.token:
                 return await self.withheld("stale_frame", start)
@@ -1241,11 +1743,26 @@ class Session:
                 region=parse_region(a.get("region"), geometry=geom),
                 index=a.get("index"),
             )
-            sem_res = resolve_semantic_target(query, active_snap, registry=self.refs, geometry=geom)
+            live_tap = op == "tap" and not a.get("strict") and not a.get("_reviewed_frame")
+            sem_res = resolve_semantic_target(query, active_snap, registry=self.refs, geometry=geom,
+                                              live_tap=live_tap)
+            if isinstance(sem_res, SemanticMiss) and sem_res.reason == "source_disagreement":
+                # AX and the video frame disagree, usually because the frame lags a transition AX
+                # already reports. Wait for one newer frame and re-fuse once before giving up.
+                t_fresh = time.monotonic()
+                try:
+                    fresh_vis = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+                except TimeoutError:
+                    fresh_vis = None
+                if fresh_vis is not None:
+                    active_snap, _ = await self._build_structured_snapshot(fresh_vis, view="elements")
+                    sem_res = resolve_semantic_target(query, active_snap, registry=self.refs, geometry=geom)
+                snap_ms += (time.monotonic() - t_fresh) * 1000.0
             if isinstance(sem_res, SemanticMiss):
                 receipt = ActionReceipt(
                     op=op,
                     status="withheld",
+                    outcome="withheld",
                     chosen_source="fused" if "ax" in active_snap.sources_used else "vision",
                     target={k: a[k] for k in ("ref", "role", "exact_label", "identifier", "within") if k in a},
                     state_before=active_snap.safe_diagnostic_summary(),
@@ -1266,6 +1783,53 @@ class Session:
             if is_consequential and not a.get("_engine_approved"):
                 return await self.withheld("separate_authorization_required", start, args=a)
 
+            expect_val = {"absent": a["absent"]} if "absent" in a else a.get("expect")
+            typed_expect = TypedCondition.from_dict(expect_val) if isinstance(expect_val, dict) else None
+            # A routed tap on a toggle or an unselected tab checks its own result through AX.
+            implicit = False
+            if a.get("_auto_routed") and op == "tap" and expect_val is None:
+                state = parse_checked_state(ctrl) if ctrl.role in ("switch", "checkbox") else None
+                if state is not None:
+                    expect_val, implicit = {"checked": not state}, True
+                elif ctrl.role == "tab" and ctrl.selected is False:
+                    expect_val, implicit = {"selected": True}, True
+                if implicit:
+                    typed_expect = TypedCondition.from_dict(expect_val)
+
+            # Already-satisfied short-circuit for explicit typed control state expectations (e.g. switch already off)
+            if (
+                typed_expect is not None
+                and op == "tap"
+                and any(getattr(typed_expect, k) is not None for k in ("checked", "value_equals", "selected"))
+                and not a.get("strict")
+            ):
+                already = self.verifier.evaluate(typed_expect, self.world, target_control=ctrl)
+                if already.met:
+                    cur_vis = self.world.latest_screen if hasattr(self.world.latest_screen, "lines") else await asyncio.to_thread(b.video.screen)
+                    data = await self.snapshot(cur_vis, start)
+                    data.update(
+                        outcome="already_satisfied",
+                        executed=False,
+                        verified=True,
+                        uncertain=False,
+                        unverifiable=False,
+                        observation_id=active_snap.observation_id,
+                        verification=already.to_dict(),
+                        receipt=ActionReceipt(
+                            op=op,
+                            status="verified",
+                            outcome="already_satisfied",
+                            chosen_source=ctrl.source,
+                            verify_source=already.channel,
+                            target={"ref": ctrl.ref, "role": ctrl.role, "point": list(sem_res.point)},
+                            state_before=active_snap.safe_diagnostic_summary(),
+                            state_after=active_snap.safe_diagnostic_summary(),
+                            stage_ms={"snapshot": snap_ms},
+                            reason="desired_state_already_present",
+                        ).to_dict(),
+                    )
+                    return data
+
             # Live AX revalidation (Candidate B): always run for consequential/strict/explicitly requested
             # targets; skip redundant 3-RTT check on fresh non-consequential snapshots in fast mode.
             t_reval = time.monotonic()
@@ -1273,21 +1837,33 @@ class Session:
             snap_age_s = (time.monotonic_ns() - int(active_snap.timestamps.get("built_ns", 0))) / 1e9 if active_snap.timestamps.get("built_ns") else 999.0
             need_reval = bool(
                 is_consequential
+                or ctrl.can_recheck_ax
                 or a.get("strict")
                 or a.get("revalidate")
                 or not fast_mode
                 or a.get("ref")
                 or snap_age_s > 5.0
             )
+            if ctrl.can_recheck_ax and (ctrl.ax_node is None or rsd is None):
+                return await self.withheld("source_disagreement", start, args=a)
             if need_reval and ctrl.ax_node is not None and rsd is not None:
-                ok_reval, reval_reason, _ = await self.ax_reader.revalidate(
+                ok_reval, reval_reason, fresh = await self.ax_reader.revalidate(
                     rsd, ctrl.ax_node, geometry=geom
                 )
+                if ok_reval and ctrl.can_recheck_ax:
+                    # Never let an old point win when a row moved or was recycled.
+                    x, y = a.get("_tap_point") or sem_res.point
+                    box = fresh.box if fresh is not None else None
+                    if (not box or fresh.label != ctrl.ax_node.label or fresh.pid != ctrl.ax_node.pid
+                            or fresh.secure or fresh.external_process or fresh.role != ctrl.ax_node.role
+                            or not (box[0] <= x <= box[2] and box[1] <= y <= box[3])):
+                        ok_reval, reval_reason = False, "source_disagreement"
                 if not ok_reval:
                     out = await self.withheld(reval_reason, start, args=a)
                     out["receipt"] = ActionReceipt(
                         op=op,
                         status="withheld",
+                        outcome="withheld",
                         chosen_source=ctrl.source,
                         target={"ref": ctrl.ref, "point": list(sem_res.point)},
                         state_before=active_snap.safe_diagnostic_summary(),
@@ -1304,19 +1880,43 @@ class Session:
                 return await self.withheld("interruption_blocked", start)
             if a.get("guard") and not workflow.has(current, a["guard"]):
                 return await self.withheld("guard_changed", start)
+            if a.get("_visual_hint"):
+                field = _field_for_hint(active_snap, current, a["_visual_hint"],
+                                        parse_region(a.get("region"), geometry=geom))
+                if field is not ctrl:
+                    return await self.withheld("guard_changed", start)
+            if a.get("_frame_guard") and self.previous is not None:
+                tx, ty = a["_tap_point"]
+                if not guard_for(self.previous, {"op": "tap", "x": tx, "y": ty}, geometry=geom)(current):
+                    return await self.withheld("guard_changed", start)
             if not a.get("_engine_approved") and any(
                 needs_review(line.text) for line in overlapping_lines(current, sem_res.point, pad=8)
             ):
                 return await self.withheld("separate_authorization_required", start)
+            plan = None
             if op == "type":
                 try:
                     check_typing_target(current, sem_res.point)
                 except GuardMiss:
                     return await self.withheld("handoff_required", start)
+                # Plan and refuse before marking input so a withheld type leaves no phantom generation.
+                plan = plan_text_entry(
+                    text=a.get("text", ""),
+                    mode=a.get("mode", "replace"),
+                    control=ctrl,
+                    keyboard_visible=active_snap.keyboard_visible,
+                    clipboard_authorized=bool(a.get("clipboard")),
+                    context_label=ctrl.label,
+                )
+                if plan.entry_refusal:
+                    return await self.withheld(plan.entry_refusal, start, args=a)
+                if plan.consequential_warning and not a.get("_engine_approved"):
+                    return await self.withheld("separate_authorization_required", start, args=a)
+                if plan.needs_select_all_clear or plan.mode in ("clear", "submit"):
+                    return await self.withheld("field_review_required", start, args=a)
             self.input_guard.begin_touch("hid")
-            self._input_generation += 1
-            self.ax_reader.mark_input()
-            pt_x, pt_y = sem_res.point
+            self._note_input_dispatched(f"semantic_{op}")
+            pt_x, pt_y = a.get("_tap_point") or sem_res.point
             t_act = time.monotonic()
             use_fast_hid = fast_mode and hasattr(b, "tap_fast") and hasattr(b, "focus_and_type_fast")
             if op == "tap":
@@ -1325,19 +1925,6 @@ class Session:
                 else:
                     timing = await b.tap(pt_x, pt_y, guard=lambda _s: True, ready=lambda _s: True)
             else:
-                mode = a.get("mode", "replace")
-                plan = plan_text_entry(
-                    text=a.get("text", ""),
-                    mode=mode,
-                    control=ctrl,
-                    keyboard_visible=active_snap.keyboard_visible,
-                    clipboard_authorized=bool(a.get("clipboard")),
-                    context_label=ctrl.label,
-                )
-                if plan.consequential_warning and not a.get("_engine_approved"):
-                    return await self.withheld("separate_authorization_required", start, args=a)
-                if plan.needs_select_all_clear or plan.mode in ("clear", "submit"):
-                    return await self.withheld("field_review_required", start, args=a)
                 if use_fast_hid:
                     timing = await b.focus_and_type_fast(
                         pt_x,
@@ -1355,9 +1942,12 @@ class Session:
                         paste=plan.use_paste,
                     )
             act_ms = (time.monotonic() - t_act) * 1000.0
-            expect_val = {"absent": a["absent"]} if "absent" in a else a.get("expect")
             post_view = a.get("view")
-            need_post_ax = bool(expect_val is not None or post_view in ("elements", "combined", "changes_since"))
+            need_post_ax = bool(
+                expect_val is not None
+                or post_view in ("elements", "combined", "changes_since")
+                or (op == "type" and a.get("_auto_routed"))
+            )
             if fast_mode and not need_post_ax and a.get("include_image") is False:
                 self.token = secrets.token_hex(8)
                 data = {
@@ -1385,6 +1975,30 @@ class Session:
                 return data
             # Fast input leaves b.last pointing at a pre-action screen.
             after_vis = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+            # Plain-text expectations keep the OCR engine's exact-line semantics and wait on the
+            # stream like a label tap does. Routed typing is verified like the OCR type path.
+            text_expect = isinstance(expect_val, str)
+            routed_type = op == "type" and bool(a.get("_auto_routed")) and expect_val is None and plan is not None
+            has_check = expect_val is not None or routed_type
+            wait_s = self._remaining(a.get("wait_ms", 2500) / 1000)
+            text_ok = None
+            early_ax = False
+            if text_expect or routed_type:
+                type_args = {"op": "type", "text": plan.text} if routed_type else None
+
+                def _text_check(screen_now):
+                    if text_expect:
+                        return workflow.expect_seen(screen_now, expect_val, current)
+                    return readback.typed_value(current, screen_now, type_args, (pt_x, pt_y))
+
+                if routed_type and not _text_check(after_vis):
+                    # The AX value is the strongest evidence for typed text. Check it before waiting on OCR.
+                    probe_snap, _ = await self._build_structured_snapshot(after_vis, view="elements")
+                    probe = _same_control(probe_snap, ctrl)
+                    early_ax = probe is not None and probe.value is not None and probe.value == plan.expected_final_value
+                if not early_ax:
+                    after_vis = await self._wait_screen(after_vis, _text_check, wait_s)
+                text_ok = _text_check(after_vis)
             prev_defer = self._defer_image
             if post_view in ("elements", "changes_since") or a.get("include_image") is False:
                 self._defer_image = True
@@ -1392,14 +2006,74 @@ class Session:
                 data = await self.snapshot(after_vis, start, timing)
             finally:
                 self._defer_image = prev_defer
-            after_snap, ax_fb = await self._build_structured_snapshot(
-                after_vis,
-                ax_hint=a.get("ax") if need_post_ax else "off",
-                view=post_view or "elements",
+            # Keep a confirmed AX readback. A second poll can lose the evidence
+            # if the field closes or the connection times out.
+            if early_ax and post_view is None:
+                after_snap, ax_fb = probe_snap, None
+            else:
+                after_snap, ax_fb = await self._build_structured_snapshot(
+                    after_vis,
+                    ax_hint=a.get("ax") if need_post_ax else "off",
+                    view=post_view or "elements",
+                )
+            control_check = typed_expect is not None and any(
+                getattr(typed_expect, k) is not None
+                for k in ("checked", "value_equals", "value_contains", "value_empty", "enabled", "selected", "focused")
             )
-            eval_res = evaluate_semantic_expect(expect_val, after_snap, screen=after_vis)
+
+            def _evaluate():
+                return self.verifier.evaluate(
+                    expect_val,
+                    self.world,
+                    target_control=ctrl if control_check else None,
+                    before_screen=current,
+                )
+
+            if text_expect:
+                ver_res = VerificationResult(
+                    met=bool(text_ok),
+                    outcome="verified" if text_ok else "failed",
+                    channel="ocr",
+                    confidence=0.9 if text_ok else 0.6,
+                    reason=None if text_ok else "expected_text_not_seen",
+                )
+            elif routed_type:
+                same = _same_control(after_snap, ctrl)
+                ax_ok = same is not None and same.value is not None and same.value == plan.expected_final_value
+                ver_res = VerificationResult(
+                    met=bool(text_ok or ax_ok),
+                    outcome="verified" if (text_ok or ax_ok) else "failed",
+                    channel="ax_state" if ax_ok else "ocr",
+                    confidence=0.95 if ax_ok else (0.85 if text_ok else 0.5),
+                    reason=None if (text_ok or ax_ok) else "typed_value_not_confirmed",
+                )
+            else:
+                ver_res = _evaluate()
+                # Typed conditions often need a transition to finish. Re-observe within the budget.
+                deadline_v = time.monotonic() + wait_s
+                while expect_val is not None and not ver_res.met and not ver_res.unverifiable and time.monotonic() < deadline_v:
+                    try:
+                        after_vis = await self._next_screen(time.monotonic_ns(), max(0.1, deadline_v - time.monotonic()))
+                    except TimeoutError:
+                        break
+                    after_snap, ax_fb = await self._build_structured_snapshot(
+                        after_vis,
+                        ax_hint=a.get("ax") if need_post_ax else "off",
+                        view=post_view or "elements",
+                    )
+                    ver_res = _evaluate()
+                if expect_val is not None and ver_res.met and after_vis is not None:
+                    prev_defer = self._defer_image
+                    if post_view in ("elements", "changes_since") or a.get("include_image") is False:
+                        self._defer_image = True
+                    try:
+                        data = await self.snapshot(after_vis, start, timing)
+                    finally:
+                        self._defer_image = prev_defer
             data["executed"] = True
-            data["verified"] = expect_val is not None and eval_res.met
+            data["verified"] = has_check and ver_res.met
+            data["unverifiable"] = ver_res.unverifiable
+            data["outcome"] = ver_res.outcome if has_check else "dispatched"
             data["observation_id"] = after_snap.observation_id
             data["resolved"] = {
                 "ref": ctrl.ref,
@@ -1407,25 +2081,55 @@ class Session:
                 "method": sem_res.method,
                 "evidence": list(sem_res.evidence),
             }
+            if has_check:
+                data["verification"] = ver_res.to_dict()
             if post_view in ("elements", "combined", "changes_since"):
                 view_payload = format_snapshot_view(after_snap, view=post_view, previous=active_snap)
                 if ax_fb:
                     view_payload["ax_fallback"] = ax_fb
                 data.update(view_payload)
+            receipt_status = (
+                "verified"
+                if data["verified"]
+                else ("uncertain" if ver_res.outcome == "uncertain" else "dispatched")
+            )
             data["receipt"] = ActionReceipt(
                 op=op,
-                status="verified" if data["verified"] else "dispatched",
+                status=receipt_status,
+                outcome=data["outcome"],
+                unverifiable=ver_res.unverifiable,
+                verify_source=ver_res.channel,
                 chosen_source=ctrl.source,
                 target={"ref": ctrl.ref, "role": ctrl.role, "point": [pt_x, pt_y]},
                 state_before=active_snap.safe_diagnostic_summary(),
                 state_after=after_snap.safe_diagnostic_summary(),
                 stage_ms={"snapshot": snap_ms, "revalidation": reval_ms, "action": act_ms},
-                reason=eval_res.unmet_reason,
+                reason=ver_res.reason,
             ).to_dict()
-            if not eval_res.met:
+            # Record verified route (or confirmed unverifiable canvas) in RouteMemory
+            if has_check and (ver_res.met or ver_res.unverifiable):
+                bundle_id = after_snap.app.get("bundle_id") or active_snap.app.get("bundle_id")
+                ax_obs = self.world.observation("ax")
+                self.route_memory.record_outcome(
+                    bundle_id=bundle_id,
+                    screen_key=compute_screen_key(active_snap),
+                    act_channel="hid_ax" if ctrl.source in ("ax", "fused") else "hid_ocr",
+                    verify_channel=ver_res.channel,
+                    ax_coverage=ax_obs.coverage if ax_obs else "none",
+                    outcome=ver_res.outcome,
+                    latency_ms=snap_ms + reval_ms + act_ms,
+                    unverifiable=ver_res.unverifiable,
+                )
+            if implicit and not ver_res.met:
+                data["implicit_check"] = "unconfirmed"
+            elif has_check and not ver_res.met and not ver_res.unverifiable:
                 data["error"] = "expectation_missed"
-                data["unmet_condition"] = eval_res.unmet_reason
+                data["unmet_condition"] = ver_res.reason
                 data["recoverable"] = True
+                if routed_type:
+                    diagnosis = readback.diagnose(current, after_vis, {"op": "type", "text": plan.text}, (pt_x, pt_y))
+                    data["readback"] = diagnosis
+                    data["recovery"] = readback.RECOVERY[diagnosis["status"]]
             return data
 
         # Direct low-latency coordinate tap fast-path (e.g. keypad digits) when include_image is False
@@ -1444,8 +2148,7 @@ class Session:
         ):
             if "frame" in a and self.token and a["frame"] != self.token:
                 return await self.withheld("stale_frame", start)
-            self._input_generation += 1
-            self.ax_reader.mark_input()
+            self._note_input_dispatched("tap_fast")
             timing = await b.tap_fast(a["x"], a["y"])
             self.token = secrets.token_hex(8)
             return {
@@ -1474,8 +2177,7 @@ class Session:
         ):
             await b.apps.launch_application(bundle, kill_existing=False)
             self.last_launch = bundle
-            self._input_generation += 1
-            self.ax_reader.mark_input()
+            self._note_input_dispatched("launch")
             self.token = secrets.token_hex(8)
             return {
                 "frame": self.token,
@@ -1709,6 +2411,13 @@ class Session:
             elif op == "type":
                 paste = a.get("clipboard", False)
                 input_method = "paste" if paste else "hid"
+                refusal = None
+                if paste and not pasteable(a["text"]):
+                    refusal = "text_entry_unsupported"
+                elif not paste and not hid_typeable(a["text"]):
+                    refusal = "clipboard_permission_required"
+                if refusal:
+                    return await self.withheld(refusal, start, args=a)
                 if raw_type:
                     field_guard = guard_for(prev_screen, a, geometry=geom)
 
@@ -1744,7 +2453,7 @@ class Session:
                         and b.last is not None
                         and not confirmed(b.last)
                         and readback.diagnose(prev_screen, b.last, a, match.point)["status"] == "absent"
-                        and a["text"].isascii()
+                        and hid_typeable(a["text"])
                         and readback.untouched(prev_screen, b.last, match.point)
                     ):
                         deadline = None
@@ -1825,8 +2534,7 @@ class Session:
             self._defer_image = prev_defer
         data.update(executed=bool(timing), verified=verified)
         if timing:
-            self._input_generation += 1
-            self.ax_reader.mark_input()
+            self._note_input_dispatched(op)
         if op == "observe" and a.get("view") and a["view"] != "legacy":
             view_mode = a["view"]
             prev_snap = (
@@ -1840,6 +2548,7 @@ class Session:
             view_payload = format_snapshot_view(struct_snap, view=view_mode, previous=prev_snap)
             if ax_fallback:
                 view_payload["ax_fallback"] = ax_fallback
+            view_payload["live_ax"] = self.live_ax.telemetry()
             data.update(view_payload)
             if view_mode in ("elements", "changes_since"):
                 data.pop("jpeg", None)
@@ -2084,6 +2793,8 @@ class Session:
                             "samples",
                             "evidence",
                             "no_visible_change",
+                            "routed",
+                            "implicit_check",
                         )
                         if k in data
                     },
@@ -2111,6 +2822,10 @@ class Session:
             completed_steps=sum("error" not in r and r.get("verified") is True for r in records),
             total_ms=round((time.monotonic() - started) * 1000),
         )
+        notes = [r["routed"] for r in records if r.get("routed")]
+        if notes:
+            # The last step's own note would otherwise stand for the whole batch.
+            data["routed"] = {"ax": notes.count("ax"), "ocr": len(notes) - notes.count("ax")}
         if "error" in data:
             data["stopped_at"] = index + 1
         data["checkpoint"] = {
@@ -2179,6 +2894,7 @@ async def serve(spare):
     serial = paired_device()
     async with open_phone(serial, still) as (route, b):
         session = Session(b, serial, require_engine_approval=True)
+        session.start_live_ax(transport=route)
         startup = dict(STARTUP)
         startup["import_ms"] = round(1000 * (waited - PROCESS_T0))
         startup["spare_idle_ms"] = round(1000 * (main_t0 - waited)) if spare else None
@@ -2189,43 +2905,50 @@ async def serve(spare):
                 print(json.dumps({"_progress": index, "total": total, "op": op}), flush=True)
 
         session.progress = report
-        while request:
-            try:
-                if request.get("_build") != BUILD:
-                    raise Refused("Kestrel version changed. Restart the engine.")
-                if request.get("capture") and (request["capture"] == "still") != still:
-                    raise Refused("Close the current capture session before switching modes")
+        try:
+            while request:
+                switch_info = None
+                try:
+                    if request.get("_build") != BUILD:
+                        raise Refused("Kestrel version changed. Restart the engine.")
+                    if request.get("capture") and (request["capture"] == "still") != still:
+                        switch_info = await session.switch_capture_mode(request["capture"])
+                        still = session.capture_manager.current_mode == "still"
+                    if route == "wifi" and not still:
+                        b.video.retryable_read = bool(request.get("_retryable_read"))
+                    if request["op"] == "batch" or request.get("_marker"):
+                        result = await session.batch(request)
+                    else:
+                        result = await session.run(request)
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                "error": safe_error(exc),
+                                "transport": route,
+                                "phase": b.phase,
+                                "uncertain": b.phase in ("input", "result"),
+                            }
+                        ),
+                        flush=True,
+                    )
+                    return
                 if route == "wifi" and not still:
-                    b.video.retryable_read = bool(request.get("_retryable_read"))
-                if request["op"] == "batch" or request.get("_marker"):
-                    result = await session.batch(request)
-                else:
-                    result = await session.run(request)
-            except Exception as exc:
-                print(
-                    json.dumps(
-                        {
-                            "error": safe_error(exc),
-                            "transport": route,
-                            "phase": b.phase,
-                            "uncertain": b.phase in ("input", "result"),
-                        }
-                    ),
-                    flush=True,
-                )
-                return
-            if route == "wifi" and not still:
-                b.video.retryable_read = False
-            result["transport"] = route
-            result["capture"] = "still" if still else "video"
-            if startup is not None:
-                startup.update(vision_warm_ms=ocr.WARM_MS, first_result_ms=_since(main_t0))
-                result["startup"] = {k: v for k, v in startup.items() if v is not None}
-                startup = None
-            cancelled = bool(request.get("_marker")) and not Path(request["_marker"]).exists()
-            last_lines = compact_lines(result, last_lines, delivered=not cancelled)
-            print(json.dumps(result), flush=True)
-            request = await asyncio.to_thread(receive)
+                    b.video.retryable_read = False
+                result["transport"] = route
+                result["capture"] = "still" if still else "video"
+                if switch_info is not None:
+                    result["capture_switched"] = switch_info
+                if startup is not None:
+                    startup.update(vision_warm_ms=ocr.WARM_MS, first_result_ms=_since(main_t0))
+                    result["startup"] = {k: v for k, v in startup.items() if v is not None}
+                    startup = None
+                cancelled = bool(request.get("_marker")) and not Path(request["_marker"]).exists()
+                last_lines = compact_lines(result, last_lines, delivered=not cancelled)
+                print(json.dumps(result), flush=True)
+                request = await asyncio.to_thread(receive)
+        finally:
+            await session.aclose()
 
 
 if __name__ == "__main__":

@@ -122,6 +122,8 @@ OPS = (
     "control",
     "sample",
     "batch",
+    "goal",
+    "set_all",
     "help",
     "stop",
     "close",
@@ -253,6 +255,31 @@ ALLOWED = {
         "authorized",
         "approval_id",
     },
+    "set_all": {
+        "scope",
+        "target",
+        "desired",
+        "max_actions",
+        "max_scrolls",
+        "stop_on_ambiguity",
+        "scroll_direction",
+        "verify_timeout_s",
+        "settle_ms",
+    },
+    "goal": {
+        "scope",
+        "goal_action",
+        "target",
+        "precondition",
+        "postcondition",
+        "desired",
+        "text",
+        "mode",
+        "clipboard",
+        "verify_timeout_s",
+        "settle_ms",
+        "approval_id",
+    },
 }
 
 FIELD_REQUIRED = {"guard", "text", "frame", "x", "y", "field_box"}
@@ -342,7 +369,7 @@ COMMON_PROPS = {
     "within": string("Container, sheet, section, or row context name", 128),
     "state": obj({"enabled": BOOL, "selected": BOOL, "focused": BOOL}),
     "mode": string("Text entry mode. Replace requires an empty field.", enum=["replace", "append"]),
-    "multiline": BOOL,
+    "multiline": {**BOOL, "description": "type only. Allow line breaks, up to 1000 characters. Pastes, so it needs clipboard permission."},
     "expect": {
         "oneOf": [
             string("Optional text expected after action or to wait for"),
@@ -350,9 +377,24 @@ COMMON_PROPS = {
                 {
                     "role": string("Expected semantic role", 48),
                     "label": string("Expected label", 256),
-                    "value": string("Expected value", 256),
+                    "label_equals": string("Exact expected label", 256),
+                    "label_contains": string("Substring expected in label", 256),
+                    "value": string("Exact expected value", 256),
+                    "value_equals": string("Exact expected value", 256),
+                    "value_contains": string("Explicit substring expected in value", 256),
+                    "value_empty": BOOL,
+                    "checked": BOOL,
+                    "enabled": BOOL,
+                    "selected": BOOL,
+                    "focused": BOOL,
+                    "visible": BOOL,
+                    "identifier": string("Expected accessibility identifier", 256),
                     "ref": string("Expected control ref", 32),
                     "absent": string("Expected text or role to disappear", 256),
+                    "modal_state": string("Expected modal state", 32),
+                    "bundle_id": string("Expected foreground bundle ID", 256),
+                    "pixel_changed": BOOL,
+                    "allow_unverifiable": BOOL,
                 }
             ),
         ]
@@ -364,6 +406,53 @@ COMMON_PROPS = {
     },
 }
 
+TYPED_CONDITION_SCHEMA = obj(
+    {
+        "role": string("Expected semantic role", 48),
+        "label": string("Expected label", 256),
+        "label_equals": string("Exact expected label", 256),
+        "label_contains": string("Substring expected in label", 256),
+        "value": string("Exact expected value", 256),
+        "value_equals": string("Exact expected value", 256),
+        "value_contains": string("Explicit substring expected in value", 256),
+        "value_empty": BOOL,
+        "checked": BOOL,
+        "enabled": BOOL,
+        "selected": BOOL,
+        "focused": BOOL,
+        "visible": BOOL,
+        "identifier": string("Expected accessibility identifier", 256),
+        "ref": string("Expected control ref", 32),
+        "absent": string("Expected text or role to disappear", 256),
+        "modal_state": string("Expected modal state", 32),
+        "bundle_id": string("Expected foreground bundle ID", 256),
+        "pixel_changed": BOOL,
+        "allow_unverifiable": BOOL,
+    }
+)
+
+TARGET_SELECTOR_SCHEMA = obj(
+    {
+        "ref": string("Snapshot control reference such as s42:7", 32),
+        "role": string("Semantic control role (e.g. switch, button, text_field)", 48),
+        "label": string("Substring label selector", 256),
+        "exact_label": string("Exact label selector", 256),
+        "identifier": string("Accessibility identifier selector", 256),
+        "within": string("Container, row, section, or sheet context", 128),
+        "checked": BOOL,
+        "enabled": BOOL,
+        "selected": BOOL,
+        "focused": BOOL,
+        "index": num(0, 20, "integer"),
+        "region": {
+            "type": "array",
+            "items": num(0, MAX_SUPPORTED_HEIGHT, "integer"),
+            "minItems": 4,
+            "maxItems": 4,
+        },
+    }
+)
+
 STEP_SCHEMA = obj({"op": string(enum=[*STEP_OPS, "wait_for"]), **COMMON_PROPS}, ["op"])
 
 SCHEMA = obj(
@@ -373,8 +462,20 @@ SCHEMA = obj(
         "recipient": string("prepare_message only. Exact visible recipient, excluding mute icons and navigation chevrons."),
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
-        "capture": string("Omit for default Mirror video on USB and Wi-Fi. Use still at session start for camera, microphone, playback or call tasks, because Mirror blocks the camera and microphone.", enum=["video", "still"]),
+        "capture": string("Omit for default Mirror video on USB and Wi-Fi. Mirror blocks the camera and microphone, so use still for camera, microphone, playback or call steps. Passing a different value switches the open session in place. Still cannot type or drag.", enum=["video", "still"]),
         "close": BOOL,
+        "scope": string("Routing hint only, not a screen guard. Verify the app first.", 128),
+        "goal_action": string("Action kind for op=goal", enum=["tap", "type"]),
+        "target": TARGET_SELECTOR_SCHEMA,
+        "precondition": TYPED_CONDITION_SCHEMA,
+        "postcondition": TYPED_CONDITION_SCHEMA,
+        "desired": TYPED_CONDITION_SCHEMA,
+        "max_actions": num(1, 32, "integer", "set_all only. Hard action cap for bounded list goals"),
+        "max_scrolls": num(0, 16, "integer", "Total swipes including finding the starting edge. Zero covers visible rows only."),
+        "stop_on_ambiguity": BOOL,
+        "scroll_direction": string("Swipe direction while scanning a list in set_all", enum=["up", "down"]),
+        "verify_timeout_s": num(0, 10, "number", "Condition wait timeout in seconds for goal verification"),
+        "settle_ms": num(50, 4000, "number", "Visual settle threshold in milliseconds"),
         **COMMON_PROPS,
         "inputs": {"type": "array", "items": string(), "minItems": 1, "maxItems": 12},
         "final_only": {**BOOL, "description": "Batch defaults to final image plus all receipts unless collecting. Set false for intermediate images."},
@@ -609,6 +710,47 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         if set(args) - fields[name] - extra - {"routine", "op", "guard", "capture", "close"}:
             raise ValueError("Unsupported routine argument")
         validate(dict(op="batch", steps=expand(args)), geometry=geometry)
+        return
+    if args["op"] == "set_all":
+        extra = set(args) - ALLOWED["set_all"] - {"op", "close", "capture"}
+        if extra:
+            raise ValueError(f"set_all allows only {sorted(ALLOWED['set_all'])}, not {sorted(extra)}")
+        target = args.get("target")
+        desired = args.get("desired")
+        if not isinstance(target, dict) or not target:
+            raise ValueError("set_all requires a non-empty target selector")
+        if "ref" in target or "index" in target:
+            raise ValueError("set_all cannot use a snapshot ref or index across rows. Use goal instead.")
+        if not isinstance(desired, dict) or not desired:
+            raise ValueError("set_all requires a non-empty desired postcondition")
+        if "checked" in target and target["checked"] == desired.get("checked"):
+            raise ValueError("Omit target.checked or select the opposite of desired.checked")
+        if "region" in target:
+            validate_box("target.region", target["region"], geometry=geometry)
+        for key in ("label", "exact_label", "within"):
+            val = target.get(key)
+            if isinstance(val, str) and needs_review(val):
+                raise ValueError("set_all cannot target consequential controls (send, buy, delete)")
+        return
+    if args["op"] == "goal":
+        extra = set(args) - ALLOWED["goal"] - {"op", "close", "capture"}
+        if extra:
+            raise ValueError(f"goal allows only {sorted(ALLOWED['goal'])}, not {sorted(extra)}")
+        target = args.get("target")
+        if not isinstance(target, dict) or not target:
+            raise ValueError("goal requires a non-empty target selector")
+        if "region" in target:
+            validate_box("target.region", target["region"], geometry=geometry)
+        action_kind = args.get("goal_action", "tap")
+        if action_kind == "type":
+            if "text" not in args or not isinstance(args["text"], str) or not args["text"].strip():
+                raise ValueError("goal with goal_action=type requires non-empty text")
+            if args.get("clipboard") is False and not args["text"].isascii():
+                raise ValueError("Unicode input needs clipboard permission")
+        elif "text" in args or "mode" in args or "clipboard" in args:
+            raise ValueError("text, mode, and clipboard require goal_action=type")
+        if args.get("postcondition") and args.get("desired"):
+            raise ValueError("Specify either postcondition or desired for goal, not both")
         return
     if args["op"] != "batch":
         validate_step({k: v for k, v in args.items() if k not in ("close", "capture")}, geometry=geometry)
@@ -854,7 +996,11 @@ def validate_step(
             multiline = bool(args.get("multiline"))
             valid_chars = all(c.isprintable() or (multiline and c == "\n") for c in raw_text)
             if len(raw_text) > (1000 if multiline else 256) or not valid_chars:
-                raise ValueError("Type 1 to 256 printable characters on one line")
+                raise ValueError(
+                    "Type up to 1000 printable characters with line breaks"
+                    if multiline
+                    else "Type 1 to 256 printable characters on one line. Set multiline=true for line breaks"
+                )
         if not (
             args.get("label")
             or args.get("near")

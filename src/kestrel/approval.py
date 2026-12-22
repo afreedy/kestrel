@@ -124,6 +124,12 @@ def action_fingerprint(action: dict) -> str:
         "region",
         "expect",
         "clipboard",
+        "scope",
+        "goal_action",
+        "target",
+        "precondition",
+        "postcondition",
+        "desired",
     )
     canonical = {"op": normalized_op, **{k: action[k] for k in keys if k in action}}
     blob = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -159,6 +165,40 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
                     target=req.target,
                     content=req.content,
                 )
+        return ApprovalRequirement(False)
+
+    if op == "set_all":
+        target = action.get("target") or {}
+        for k in ("label", "exact_label", "within"):
+            val = target.get(k)
+            if isinstance(val, str) and needs_review(val):
+                return ApprovalRequirement(
+                    required=True,
+                    reason="batch_consequential_forbidden",
+                    summary=f"set_all cannot target consequential control '{val}'",
+                    target=val,
+                )
+        return ApprovalRequirement(False)
+
+    if op == "goal":
+        target = action.get("target") or {}
+        label = target.get("exact_label") or target.get("label") or ""
+        if isinstance(label, str) and label and needs_review(label):
+            return ApprovalRequirement(
+                required=True,
+                reason="consequential_control",
+                summary=f"Goal action on '{label}'",
+                target=label,
+                content=action.get("text"),
+            )
+        if action.get("goal_action") == "type" and action.get("mode") == "submit":
+            return ApprovalRequirement(
+                required=True,
+                reason="consequential_return_submit",
+                summary=f"Submit text via goal in '{label or target.get('ref') or 'field'}'",
+                target=label or target.get("ref") or "field",
+                content=action.get("text"),
+            )
         return ApprovalRequirement(False)
 
     if op == "read_clipboard":

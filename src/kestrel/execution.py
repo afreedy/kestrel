@@ -26,6 +26,7 @@ Implements Items 19-28 of the Kestrel upgrade plan:
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import deque
 from dataclasses import dataclass, field
 import re
@@ -35,6 +36,7 @@ from typing import Any, Literal
 from .ax_remote import AXNode, AXTreeSnapshot, RemoteAXClient, RemoteAXError
 from .config import needs_review
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
+from .keyboard_hid import hid_typeable, pasteable
 from .screen import region_p90_diff
 from .snapshot import ControlNode, ScreenSnapshot
 
@@ -251,9 +253,23 @@ def evaluate_semantic_expect(
 
     want_role = expect.get("role")
     want_label = expect.get("label")
+    want_label_equals = expect.get("label_equals")
     want_value = expect.get("value")
+    want_value_equals = expect.get("value_equals")
+    want_value_contains = expect.get("value_contains")
+    want_checked = expect.get("checked")
+    want_enabled = expect.get("enabled")
+    want_selected = expect.get("selected")
+    want_focused = expect.get("focused")
     want_ref = expect.get("ref")
     want_absent = expect.get("absent")
+    want_modal = expect.get("modal_state")
+    want_bundle = expect.get("bundle_id")
+
+    if want_bundle is not None and snapshot.app.get("bundle_id") != want_bundle:
+        return WaitEvaluation(False, f"bundle_mismatch:{want_bundle}")
+    if want_modal is not None and snapshot.modal_state != want_modal:
+        return WaitEvaluation(False, f"modal_state_mismatch:{want_modal}")
 
     if want_absent:
         if not any(c.visible is not False for c in snapshot.controls):
@@ -264,12 +280,47 @@ def evaluate_semantic_expect(
                 continue
             if c.role.casefold() == ab or (c.label and ab in c.label.casefold()):
                 return WaitEvaluation(False, f"expected_absent_still_present:{want_absent}")
-        if not any(k in expect for k in ("role", "label", "value", "ref")):
+        if not any(
+            k in expect
+            for k in (
+                "role",
+                "label",
+                "label_equals",
+                "value",
+                "value_equals",
+                "value_contains",
+                "checked",
+                "enabled",
+                "selected",
+                "focused",
+                "ref",
+            )
+        ):
             return WaitEvaluation(True)
 
+    control_keys = (
+        "role",
+        "label",
+        "label_equals",
+        "value",
+        "value_equals",
+        "value_contains",
+        "checked",
+        "enabled",
+        "selected",
+        "focused",
+        "ref",
+    )
+    if (want_bundle is not None or want_modal is not None) and not any(k in expect for k in control_keys):
+        return WaitEvaluation(True)
+
     if want_role == "sheet" and snapshot.modal_state == "sheet":
-        if not want_label and not want_value:
+        if not want_label and not want_label_equals and want_value is None and want_value_equals is None:
             return WaitEvaluation(True)
+
+    exact_value = want_value_equals if want_value_equals is not None else (
+        str(want_value) if want_value is not None else None
+    )
 
     for c in snapshot.controls:
         if c.visible is False:
@@ -278,9 +329,32 @@ def evaluate_semantic_expect(
             continue
         if want_role and c.role.casefold() != want_role.casefold():
             continue
+        if want_label_equals is not None and (not c.label or c.label.strip().casefold() != str(want_label_equals).strip().casefold()):
+            continue
         if want_label and (not c.label or want_label.casefold() not in c.label.casefold()):
             continue
-        if want_value is not None and (c.value is None or str(want_value) not in c.value):
+        # Strict exact equality for value/value_equals ("10" must NEVER match "100").
+        if exact_value is not None and (c.value is None or c.value != str(exact_value)):
+            continue
+        if want_value_contains is not None and (c.value is None or str(want_value_contains) not in c.value):
+            continue
+        if want_checked is not None:
+            raw_v = (c.value or "").strip().casefold()
+            if raw_v in ("1", "on", "true", "yes", "enabled", "checked"):
+                actual_checked: bool | None = True
+            elif raw_v in ("0", "off", "false", "no", "disabled", "unchecked"):
+                actual_checked = False
+            elif c.role in ("checkbox", "radio", "tab"):
+                actual_checked = c.selected
+            else:
+                actual_checked = None
+            if actual_checked is not bool(want_checked):
+                continue
+        if want_enabled is not None and c.enabled is not bool(want_enabled):
+            continue
+        if want_selected is not None and c.selected is not bool(want_selected):
+            continue
+        if want_focused is not None and c.focused is not bool(want_focused):
             continue
         return WaitEvaluation(True, matched_ref=c.ref)
 
@@ -333,6 +407,8 @@ class TextEntryPlan:
     existing_value: str | None
     expected_final_value: str | None
     warnings: tuple[str, ...] = ()
+    # Set when the chosen input method cannot carry this text. Callers withhold before any input.
+    entry_refusal: str | None = None
 
 
 def plan_text_entry(
@@ -371,6 +447,13 @@ def plan_text_entry(
     elif context_label and needs_review(context_label):
         consequential = True
 
+    entry_refusal = None
+    if text and mode != "clear":
+        if use_paste:
+            entry_refusal = None if pasteable(text) else "text_entry_unsupported"
+        elif not hid_typeable(text):
+            entry_refusal = "clipboard_permission_required"
+
     if mode == "clear":
         expected = ""
     elif mode == "append":
@@ -389,6 +472,7 @@ def plan_text_entry(
         existing_value=existing,
         expected_final_value=expected,
         warnings=tuple(warnings),
+        entry_refusal=entry_refusal,
     )
 
 
@@ -397,6 +481,7 @@ def verify_text_entry_result(
     observed_value: str | None,
     *,
     ocr_text: str | None = None,
+    allow_contained: bool = False,
 ) -> dict[str, Any]:
     """Verify exact Unicode, emoji, multiline, or partial input before any retry (Item 22)."""
     expected = plan.expected_final_value or ""
@@ -406,7 +491,7 @@ def verify_text_entry_result(
         return {"verified": ok, "status": "cleared" if ok else "not_cleared", "retry_safe": False}
     if actual == expected:
         return {"verified": True, "status": "exact_match", "retry_safe": False}
-    if expected and expected in actual:
+    if allow_contained and expected and expected in actual:
         return {"verified": True, "status": "contained_match", "retry_safe": False}
     # Partial input detection: NEVER blindly retype when partial characters landed!
     if expected and actual and (expected.startswith(actual) or actual.startswith(expected[: min(4, len(expected))])):
@@ -751,20 +836,35 @@ class ActionReceipt:
     stage_ms: dict[str, float]
     reason: str | None = None
     recovery: str | None = None
+    outcome: Literal["already_satisfied", "verified", "withheld", "failed", "uncertain"] | None = None
+    unverifiable: bool = False
+    verify_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        resolved_outcome = self.outcome
+        if resolved_outcome is None:
+            resolved_outcome = {
+                "withheld": "withheld",
+                "verified": "verified",
+                "uncertain": "uncertain",
+                "dispatched": "verified" if not self.reason else "failed",
+            }.get(self.status, "uncertain")
         out: dict[str, Any] = {
             "op": self.op,
             "status": self.status,
-            "executed": self.status in ("dispatched", "verified", "uncertain"),
-            "verified": self.status == "verified",
-            "uncertain": self.status == "uncertain",
+            "outcome": resolved_outcome,
+            "executed": self.status in ("dispatched", "verified", "uncertain") and resolved_outcome != "already_satisfied",
+            "verified": self.status == "verified" or resolved_outcome == "already_satisfied",
+            "uncertain": self.status == "uncertain" or resolved_outcome == "uncertain",
+            "unverifiable": self.unverifiable,
             "chosen_source": self.chosen_source,
             "target": dict(self.target),
             "state_before": dict(self.state_before),
             "state_after": dict(self.state_after),
             "stage_ms": {k: round(float(v), 1) for k, v in self.stage_ms.items()},
         }
+        if self.verify_source:
+            out["verify_source"] = self.verify_source
         if self.reason:
             out["reason"] = self.reason
         if self.recovery:
@@ -805,33 +905,14 @@ class IsolatedAXReader:
                 await asyncio.wait_for(self._client.connect(timeout=min(budget, 3.0)), budget)
             if mode == "dump":
                 tree = await asyncio.wait_for(
-                    self._client.capture_subscribed_dump(geometry=geometry, timeout=budget),
-                    budget + 0.25,
+                    self._client.capture_subscribed_dump(geometry=geometry, timeout=budget, wait_additional_s=0.35),
+                    budget + 0.6,
                 )
             else:
-                try:
-                    tree = await asyncio.wait_for(
-                        self._client.capture_explicit_snapshot(geometry=geometry, timeout=budget),
-                        budget + 0.25,
-                    )
-                except (TimeoutError, RemoteAXError) as snap_exc:
-                    snap_code = snap_exc.code if isinstance(snap_exc, RemoteAXError) else "timed_out"
-                    if snap_code != "timed_out":
-                        raise
-                    # Candidate C fallback: subscribed dump returns visibleChildren only,
-                    # avoiding offscreen chat/feed cell blowups in heavy apps.
-                    await self.retire()
-                    self._client = RemoteAXClient(rsd, transport=transport)
-                    sub_budget = min(budget, 2.5)
-                    await asyncio.wait_for(self._client.connect(timeout=min(sub_budget, 2.0)), sub_budget)
-                    tree = await asyncio.wait_for(
-                        self._client.capture_subscribed_dump(
-                            geometry=geometry,
-                            timeout=sub_budget,
-                            wait_additional_s=0.35,
-                        ),
-                        sub_budget + 0.6,
-                    )
+                tree = await asyncio.wait_for(
+                    self._client.capture_explicit_snapshot(geometry=geometry, timeout=budget),
+                    budget + 0.25,
+                )
             self.consecutive_failures = 0
             self.last_error = None
             return tree, None
@@ -899,6 +980,10 @@ class SingleInputDriverGuard:
             )
         self._last_touch_driver = driver
 
+    @property
+    def uncertain_touch_pending(self) -> bool:
+        return self._uncertain_touch_pending
+
     def mark_touch_uncertain(self) -> None:
         self._uncertain_touch_pending = True
 
@@ -908,3 +993,192 @@ class SingleInputDriverGuard:
     @property
     def uncertain_pending(self) -> bool:
         return self._uncertain_touch_pending
+
+
+class LiveAXManager:
+    """Manages a persistent AX notification subscription feeding a WorldModel, with polling fallback."""
+
+    def __init__(
+        self,
+        reader: IsolatedAXReader | None = None,
+        *,
+        stale_subscription_ms: float | None = None,
+        post_input_settle_ms: float = 300.0,
+    ):
+        self.reader = reader or IsolatedAXReader()
+        # Agents usually take 3 to 6 s between calls. A quiet subscribed screen stays valid until
+        # iOS pushes a change or Kestrel sends input, so the cache window has to cover that gap.
+        if stale_subscription_ms is None:
+            try:
+                stale_subscription_ms = float(os.getenv("KESTREL_LIVE_AX_STALE_MS", "5000"))
+            except ValueError:
+                stale_subscription_ms = 5000.0
+        self.stale_subscription_ms = stale_subscription_ms
+        # A pushed dump can describe the screen from just before an input yet arrive just after it.
+        # WorldModel stamps trees with the generation current at arrival, so ignore early pushes.
+        self.post_input_settle_ms = post_input_settle_ms
+        self._sub_client: RemoteAXClient | None = None
+        self._world = None
+        self.subscription_failures = 0
+        self.last_input_ns = 0
+        self.served_from_subscription = 0
+        self.polled = 0
+        self.last_decision: str | None = None
+        self._tree_ready = asyncio.Event()
+
+    @property
+    def subscription_active(self) -> bool:
+        return bool(self._sub_client is not None and self._sub_client.subscription_active)
+
+    @property
+    def notification_count(self) -> int:
+        return self._sub_client.notification_count if self._sub_client is not None else 0
+
+    async def start(self, rsd, world, *, transport: str = "unknown", geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> bool:
+        """Start a dedicated subscribed AX stream pushing updates into `world`. Falls back cleanly."""
+        self._world = world
+        if self.subscription_active:
+            return True
+        try:
+            client = RemoteAXClient(rsd, transport=transport)
+            await asyncio.wait_for(client.connect(timeout=2.5), 3.0)
+
+            def received(tree):
+                world.ingest_ax(tree, mode="live_subscription")
+                self._tree_ready.set()
+
+            client.start_subscription(received, geometry=geometry)
+            self._sub_client = client
+            return True
+        except Exception as exc:
+            self._tree_ready.set()
+            self.subscription_failures += 1
+            world.record_source_failure("ax", f"subscription_start_failed:{type(exc).__name__}")
+            return False
+
+    def mark_input(self) -> None:
+        self.last_input_ns = time.monotonic_ns()
+        self._tree_ready.clear()
+        self.reader.mark_input()
+        if self._sub_client is not None:
+            self._sub_client.mark_input()
+
+    def _cache_refusal(self, world) -> str | None:
+        """Why the latest subscribed tree cannot stand in for a fresh read, or None if it can."""
+        if not self.subscription_active:
+            return "subscription_inactive"
+        tree = world.latest_ax
+        ax_obs = world.observation("ax")
+        if tree is None or ax_obs is None or not ax_obs.valid:
+            return "no_tree"
+        if not str(getattr(tree, "mode", "")).startswith("subscribed"):
+            return "not_subscribed_tree"
+        if not any(not n.is_application and n.visible is not False for n in tree.nodes):
+            return "empty_tree"
+        if ax_obs.input_generation != world.input_generation:
+            return "input_since_tree"
+        arrived = getattr(tree, "arrived_ns", 0) or ax_obs.observed_at_ns
+        if self.last_input_ns and arrived < self.last_input_ns + self.post_input_settle_ms * 1e6:
+            return "tree_within_input_settle"
+        if ax_obs.age_ms() > self.stale_subscription_ms:
+            return "tree_too_old"
+        return None
+
+    def telemetry(self) -> dict[str, Any]:
+        client = self._sub_client
+        last_push = getattr(client, "last_notification_ns", 0) if client is not None else 0
+        return {
+            "subscription_active": self.subscription_active,
+            "notifications": self.notification_count,
+            "unsolicited": getattr(client, "unsolicited_count", 0) if client is not None else 0,
+            "subscription_failures": self.subscription_failures,
+            "last_push_age_ms": round((time.monotonic_ns() - last_push) / 1e6) if last_push else None,
+            "served_from_subscription": self.served_from_subscription,
+            "polled": self.polled,
+            "last_decision": self.last_decision,
+            "stale_after_ms": self.stale_subscription_ms,
+        }
+
+    async def get_fresh_tree(
+        self,
+        rsd,
+        world,
+        *,
+        transport: str = "unknown",
+        geometry: ScreenGeometry = DEFAULT_GEOMETRY,
+        mode: Literal["snapshot", "dump"] = "snapshot",
+        timeout_s: float | None = None,
+        after_ns: int | None = None,
+    ) -> tuple[AXTreeSnapshot | None, str | None]:
+        """Return a fresh live-subscribed AX tree if current, else fall back to bounded polling."""
+        # Let the subscription connect before opening a competing AX channel.
+        # Concurrent requests can delay the initial dump past both timeouts.
+        if self._world is None:
+            await asyncio.sleep(0)
+        refusal = self._cache_refusal(world)
+        if (refusal and self._world is world and not self._tree_ready.is_set()
+                and (self.subscription_active or not self.subscription_failures)):
+            grace = 1.8 if not self.notification_count else 0.45
+            try:
+                await asyncio.wait_for(self._tree_ready.wait(), min(grace, timeout_s or grace))
+            except TimeoutError:
+                pass
+            refusal = self._cache_refusal(world)
+        if after_ns is not None and refusal is None:
+            if world.latest_ax.arrived_ns <= after_ns or world.latest_ax.truncated:
+                refusal = "incomplete_field_snapshot"
+        if refusal is None:
+            self.served_from_subscription += 1
+            self.last_decision = "subscription"
+            return world.latest_ax, None
+
+        if mode == "dump":
+            # A channel used for a previous poll may have consumed its initial
+            # visible-controls dump. Reconnect to request a new one.
+            await self.reader.retire()
+        self.polled += 1
+        self.last_decision = f"poll:{refusal}"
+        tree, err = await self.reader.read_snapshot(
+            rsd,
+            transport=transport,
+            geometry=geometry,
+            mode=mode,
+            timeout_s=timeout_s,
+        )
+        # The fixed foreground probe can land in blank space. A full tree may
+        # already have arrived on the independent subscription during the poll.
+        empty = tree is not None and not any(not n.is_application and n.visible is not False for n in tree.nodes)
+        if mode == "snapshot" and (err in ("no_ax_hit", "timed_out") or empty):
+            reason = err or "empty_tree"
+            if self._cache_refusal(world) is None:
+                self.served_from_subscription += 1
+                self.last_decision = f"subscription_after:{reason}"
+                return world.latest_ax, None
+            # Start a fresh dump channel. A reused poll channel may have already
+            # consumed the initial dump while waiting for its explicit response.
+            if empty:
+                await self.reader.retire()
+            self.last_decision = f"dump_after:{reason}"
+            self.polled += 1
+            tree, err = await self.reader.read_snapshot(
+                rsd, transport=transport, geometry=geometry, mode="dump", timeout_s=timeout_s,
+            )
+            mode = "dump"
+            if err == "timed_out" and self._cache_refusal(world) is None:
+                self.served_from_subscription += 1
+                self.last_decision = f"subscription_after:{reason}"
+                return world.latest_ax, None
+        if tree is not None:
+            world.ingest_ax(tree, mode=f"polling:{mode}", rebuild_snapshot=False)
+        elif err:
+            world.record_source_failure("ax", err)
+        return tree, err
+
+    async def stop(self) -> None:
+        client, self._sub_client = self._sub_client, None
+        if client is not None:
+            try:
+                await asyncio.wait_for(client.close(), 1.5)
+            except Exception:
+                pass
+        await self.reader.retire()

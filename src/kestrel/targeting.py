@@ -820,7 +820,10 @@ def _promote_actionable_ancestor(control, by_ref):
     return control, None
 
 
-def resolve_semantic_target(query: SemanticQuery, snapshot, *, registry=None, geometry: ScreenGeometry | None = None):
+def resolve_semantic_target(
+    query: SemanticQuery, snapshot, *, registry=None, geometry: ScreenGeometry | None = None,
+    live_tap: bool = False, match_row_title: bool = False,
+):
     """Resolve role, exact_label, identifier, state, containment, or short ref on a ScreenSnapshot."""
     from .snapshot import StaleReferenceError
 
@@ -841,7 +844,7 @@ def resolve_semantic_target(query: SemanticQuery, snapshot, *, registry=None, ge
         target_ctrl, promoted = _promote_actionable_ancestor(ctrl, by_ref)
         if target_ctrl.enabled is False:
             return SemanticMiss("target_disabled", (target_ctrl.to_compact_dict(),))
-        if target_ctrl.disagreement:
+        if target_ctrl.disagreement and not (live_tap and target_ctrl.can_recheck_ax):
             return SemanticMiss("source_disagreement", (target_ctrl.to_compact_dict(),))
         pt = target_ctrl.center
         box = target_ctrl.visible_bounds or target_ctrl.bounds
@@ -909,10 +912,18 @@ def resolve_semantic_target(query: SemanticQuery, snapshot, *, registry=None, ge
             ev.append(f"role={ctrl.role}")
         if exact_fold is not None:
             c_lbl = (ctrl.label or "").strip().casefold()
-            if c_lbl != exact_fold:
+            if c_lbl == exact_fold:
+                score += 8
+                ev.append(f"exact_label={ctrl.label}")
+            elif (match_row_title and ctrl.source in ("ax", "fused") and ctrl.actionable
+                  and ctrl.role in ("button", "link") and not ctrl.external_process
+                  and c_lbl and c_lbl.splitlines()[0].strip() == exact_fold):
+                # A row may announce its title and metadata on separate lines.
+                # Only auto-routed label taps can match the complete first line.
+                score += 8
+                ev.append("label=ax_row_title")
+            else:
                 continue
-            score += 8
-            ev.append(f"exact_label={ctrl.label}")
         elif label_fold is not None:
             c_lbl = (ctrl.label or "").strip().casefold()
             if c_lbl == label_fold:
@@ -957,7 +968,7 @@ def resolve_semantic_target(query: SemanticQuery, snapshot, *, registry=None, ge
         )
 
     _, ctrl, promoted_from, ev = chosen
-    if ctrl.disagreement:
+    if ctrl.disagreement and not (live_tap and ctrl.can_recheck_ax):
         return SemanticMiss("source_disagreement", (ctrl.to_compact_dict(),))
     pt = ctrl.center
     box = ctrl.visible_bounds or ctrl.bounds

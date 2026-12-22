@@ -20,6 +20,7 @@ def page(title, ns):
 class Reaction(unittest.IsolatedAsyncioTestCase):
     def session(self, before, after):
         b = AsyncMock()
+        b.info = Mock(rsd=None)
         b.video = Mock()
         b.video.screen.side_effect = lambda *a, **k: after
         b.keyboard = object()

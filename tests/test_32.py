@@ -46,6 +46,10 @@ UNLOCKED = {"lockScreenVisible": False, "standByVisible": False}
 
 
 class Fingerprint(unittest.TestCase):
+    def test_engine_modules_are_fingerprinted(self):
+        modules = {p.name for p in kestrel_config.ROOT.glob("*.py")} - {"__main__.py"}
+        self.assertFalse(modules.difference(kestrel_config.SOURCES))
+
     def test_warm_calls_skip_hashing_until_a_file_changes(self):
         self.assertEqual(kestrel_config.build_id(), kestrel_config.BUILD)
         with patch("pathlib.Path.read_bytes", side_effect=AssertionError("rehashed")):
@@ -423,7 +427,7 @@ class Diagnosis(unittest.TestCase):
         moved = Screen(None, (Line("see you at 5", (20, 300, 300, 320), 1.0),))
         self.assertEqual(readback.diagnose(empty, moved, a, (100, 610))["status"], "elsewhere")
         self.assertEqual(readback.diagnose(self.field("see you at 5", 1.0), self.field("see you at 5"), a, (100, 610))["status"], "already_present")
-        self.assertEqual(set(readback.RECOVERY), {"already_present", "near_match", "elsewhere", "partial", "absent"})
+        self.assertEqual(set(readback.RECOVERY), {"already_present", "near_match", "elsewhere", "partial", "absent", "lines_partial"})
 
     def test_failure_detail(self):
         s = Screen(None, (Line("AlexRivera", (10, 10, 100, 30)), Line("Settings", (10, 50, 100, 70))))
