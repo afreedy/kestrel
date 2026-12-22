@@ -63,6 +63,13 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
             apps=(AXAppInfo(pid=1, bundle_id="com.apple.mobiletimer"),), root_keys=("1:n0",), nodes=nodes,
         )
 
+    async def test_unchecked_tap_is_dispatched_only(self):
+        self.nodes = (_node("n1", "button", "Open", (20, 120, 180, 40)),)
+        res = await self.sess.run({"op": "tap", "label": "Open"})
+        self.assertEqual(res["routed"], "ax")
+        self.assertFalse(res["verified"])
+        self.assertEqual(res["outcome"], "dispatched")
+
     async def test_label_tap_routes_through_ax_and_checks_the_tab(self):
         res = await self.sess.run({"op": "tap", "label": "World Clock"})
         self.assertEqual(res["routed"], "ax")

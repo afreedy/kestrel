@@ -45,7 +45,7 @@ def load(path: Path, since: float | None, build: str | None, client: str | None)
 
 
 def summarize(rows):
-    inputs = [r for r in rows if r.get("op") in INPUT_OPS]
+    inputs = [r for r in rows if r.get("op") in INPUT_OPS and r.get("error") != "not_attempted"]
 
     def world(r):
         return r.get("target") in ("ref", "goal", "set_all") or r.get("routed") == "ax"

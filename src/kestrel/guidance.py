@@ -11,10 +11,12 @@ START = (
     "Combine all predictable steps in one call, including launch, taps, typing and scrolling. "
     "For a known app skip preliminary help and observe. Keep final_only=true unless intermediate images matter. "
     "Stop at the first choice. Reuse the session and latest frame. Use label for taps and type(label,text) to focus and type together. "
-    "Taps and typing run through the accessibility world model when the screen exposes one; check routed and verification. "
-    "Prefer a label or ref to x,y. On an unfamiliar screen observe(view=elements) once and use its refs. "
-    "For one control's state, such as a selected tab, a switch or a field value, use op=goal with a postcondition. "
-    "For the same toggle across a list use one op=set_all, never a series of taps. Both verify and skip work already done. "
+    "Prefer labels. On unfamiliar screens observe(view=elements) once and use refs before x,y. "
+    "The accessibility world model can route taps and typing. routed describes the path only. "
+    "Check verified and inspect OCR fallback or unconfirmed results before continuing. "
+    "Use op=goal with a postcondition for one state or individual exceptions. "
+    "Use op=set_all only when every matching toggle should change to the same state. "
+    "Check the screen first, then require verified=true and complete coverage. "
     "Check step results and the final image. Never replay completed or uncertain input. "
     "Keep sends, purchases and deletions separate. Verify the target and user authorization. "
     "Hand authentication to the owner. Use close=true on the last call. Only for onboarding, use op=setup."
@@ -28,7 +30,7 @@ POLICIES = {
 }
 
 GUIDE = """Use one batch for a predictable path, for example {"op":"batch","steps":[{"op":"launch","app":"Clock"},{"op":"tap","label":"Stopwatch","region":"bottom"}],"close":true}. If the next screen is unknown, take one step and inspect its result. Use the app's own search first.
-Use observe(view="elements") for numbered controls and tap(ref=...) on that same screen. For repetitive non-consequential list toggles use op=set_all(target,desired,max_actions), or op=goal(target,precondition,postcondition) for typed state checks. For text to disappear use absent="Loading" at the step level. Use expect="Results" for text to appear.
+Use observe(view="elements") for numbered controls and tap(ref=...) on that same screen. Use set_all only for uniform list toggles. It seeks the starting edge within max_scrolls, then scans the list. Zero swipes covers visible rows only. For exclusions use separate goal calls with exact targets and postconditions. For text to disappear use absent="Loading" at the step level. Use expect="Results" for text to appear.
 Target visible text with label. Disambiguate with region or near. For an icon use near with offset_x,offset_y or reviewed x,y with frame. Put frame on the batch for the first coordinate. Later steps need live targets. Use when for optional steps, expect for predictable transitions, stable_ms for moving results and swipe(direction,until,max_swipes) for bounded scrolling.
 Use final_only=false only when intermediate images matter. Inspect steps and checkpoint even on errors. executed means input ran. Verify the requested outcome on screen. If recoverable and no effect is uncertain, replan only unfinished steps from the latest frame. A missed expectation can follow a successful tap. Stop on denial, handoff_required, device_busy, takeover or uncertainty.
 Use type for searches and drafts. For line breaks set multiline=true. It pastes, so it needs clipboard permission. Check input_method and verified. Short numbers use keys. clipboard=false uses paced ASCII keys. Leave secrets to the owner. For an already focused field use type(focused=true,frame,guard,x,y,text). Observe before read_clipboard. Copied text goes to the client.

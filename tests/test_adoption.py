@@ -15,6 +15,11 @@ import adoption_report
 
 
 class AdoptionLog(unittest.TestCase):
+    def test_skipped_semantic_actions_do_not_count(self):
+        report = adoption_report.summarize([dict(op="goal", target="goal", error="not_attempted")])
+        self.assertEqual(report["input_steps"], 0)
+        self.assertIsNone(report["world_model_share"])
+
     def test_records_kinds_and_codes_without_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "adoption.jsonl"
@@ -41,8 +46,8 @@ class AdoptionLog(unittest.TestCase):
             self.assertEqual(rows[3]["error"], "not_attempted")
             self.assertEqual(rows[0]["client"], "codex_mcp_client")
             report = adoption_report.summarize(adoption_report.load(path, None, None, None))
-            self.assertEqual(report["input_steps"], 3)
-            self.assertEqual(report["world_model_share"], round(1 / 3, 3))
+            self.assertEqual(report["input_steps"], 2)
+            self.assertEqual(report["world_model_share"], 0.5)
 
     def test_server_only_records_while_serving(self):
         self.assertFalse(MCPServer(Mock()).record_adoption)

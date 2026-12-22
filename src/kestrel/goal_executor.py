@@ -37,7 +37,7 @@ from .verifier import (
 )
 from .world_model import WorldModel
 
-CoverageStatus = Literal["complete", "partial_truncated", "partial_limit", "stopped_early"]
+CoverageStatus = Literal["complete", "visible_only", "partial_truncated", "partial_limit", "stopped_early"]
 RefreshCallback = Callable[[bool], Awaitable[None]]  # refresh(need_ocr: bool)
 StopCallback = Callable[[], str | None]
 
@@ -148,6 +148,9 @@ class GoalExecutor:
         verify_timeout_s = float(goal.get("verify_timeout_s", 1.5))
         settle_ms = float(goal.get("settle_ms", 300.0))
 
+        if {"ref", "index"} & target_sel.keys():
+            raise ValueError("Use goal for a snapshot ref or index")
+
         # Safety check on selector text before touching anything
         for key in ("label", "exact_label", "within"):
             val = target_sel.get(key)
@@ -165,6 +168,9 @@ class GoalExecutor:
                     "ms": round((time.monotonic() - t_start) * 1000.0, 1),
                 }
 
+        # A checked filter selects work, not the population whose state must be proven.
+        base_sel = {k: v for k, v in target_sel.items() if k != "checked"}
+
         # Top execution channel: deterministic App Intent / Shortcut when registered for scope
         if scope and self.router.has_intent(scope):
             gen = self.world.advance_input_generation("intent_goal")
@@ -172,8 +178,13 @@ class GoalExecutor:
                 mark_input()
             disp = await self.router.dispatch_intent(scope, goal, input_generation=gen)
             await refresh(False)
+            snap = self.world.snapshot
+            matches = find_matching_controls(base_sel, snap, geometry=self.world.geometry) if snap else []
             ver = self.verifier.evaluate(desired, self.world)
-            outcome: OutcomeStatus = "verified" if (disp.executed and not disp.uncertain and ver.met) else (
+            confirmed = bool(matches) and all(
+                self.verifier.evaluate(desired, self.world, target_control=c).met for c in matches
+            )
+            outcome: OutcomeStatus = "verified" if (disp.executed and not disp.uncertain and confirmed) else (
                 "uncertain" if disp.uncertain else "failed"
             )
             return {
@@ -204,7 +215,7 @@ class GoalExecutor:
                     "status": "complete" if outcome == "verified" else "stopped_early",
                     "reached_end_of_list": outcome == "verified",
                     "ax_truncated": False,
-                    "encountered_count": 1,
+                    "encountered_count": len(matches),
                     "changed_count": 1 if outcome == "verified" else 0,
                     "already_satisfied_count": 0,
                     "remaining_matching_visible": 0 if outcome == "verified" else 1,
@@ -229,9 +240,9 @@ class GoalExecutor:
         stop_outcome: OutcomeStatus = "verified"
         recovery_hint: str | None = None
         scroll_tracker = ScrollTracker(self.world.geometry)
-
-        # Build base selector without the `checked` precondition so we can also count already-satisfied rows
-        base_sel = {k: v for k, v in target_sel.items() if k != "checked"}
+        # Prove the opposite boundary before acting. Both directions share one budget.
+        seeking_start = max_scrolls > 0
+        page_recorded = False
 
         while True:
             if stop_check is not None:
@@ -261,18 +272,20 @@ class GoalExecutor:
                 recovery_hint = "Unexpected overlay or interruption detected. Inspect the screen before continuing."
                 break
 
-            # Track all base controls on screen for accurate encountered / already-satisfied accounting
-            all_base = find_matching_controls(base_sel, snap, geometry=self.world.geometry)
-            for c in all_base:
-                k = _logical_dedup_key(c)
-                seen_all_keys.add(k)
-                if desired is not None and k not in handled_keys:
-                    if self.verifier.evaluate(desired, self.world, target_control=c).met:
-                        already_satisfied_keys.add(k)
+            pending = []
+            if not seeking_start:
+                # Track all base controls on screen for accurate encountered / already-satisfied accounting
+                all_base = find_matching_controls(base_sel, snap, geometry=self.world.geometry)
+                for c in all_base:
+                    k = _logical_dedup_key(c)
+                    seen_all_keys.add(k)
+                    if desired is not None and k not in handled_keys:
+                        if self.verifier.evaluate(desired, self.world, target_control=c).met:
+                            already_satisfied_keys.add(k)
 
-            # Find matching controls that still need action
-            candidates = find_matching_controls(target_sel, snap, geometry=self.world.geometry)
-            pending = [c for c in candidates if _logical_dedup_key(c) not in handled_keys]
+                # Find matching controls that still need action
+                candidates = find_matching_controls(target_sel, snap, geometry=self.world.geometry)
+                pending = [c for c in candidates if _logical_dedup_key(c) not in handled_keys]
 
             if pending:
                 if actions_taken >= max_actions:
@@ -495,7 +508,7 @@ class GoalExecutor:
 
             # Record each page once. The post-scroll check below already recorded this page, and
             # recording it again would read as a stalled scroll and end the list after page two.
-            if scrolls_taken == 0:
+            if not page_recorded:
                 scroll_tracker.record_snapshot(snap)
             if scrolls_taken >= max_scrolls:
                 stopped_reason = "max_scrolls_reached"
@@ -505,7 +518,7 @@ class GoalExecutor:
             x0, y0, x1, y1 = scroll_tracker.select_container(snap)
             cx = int(round((x0 + x1) * 0.5))
             h = max(40.0, y1 - y0)
-            if scroll_dir == "up":
+            if (scroll_dir == "up") != seeking_start:
                 start_pt = (cx, int(round(y0 + h * 0.78)))
                 end_pt = (cx, int(round(y0 + h * 0.22)))
             else:
@@ -530,17 +543,31 @@ class GoalExecutor:
                 stop_outcome = "uncertain"
                 break
             after_report = scroll_tracker.record_snapshot(after_snap)
+            page_recorded = True
             if after_report.end_of_list:
+                if seeking_start:
+                    seeking_start = False
+                    scroll_tracker = ScrollTracker(self.world.geometry)
+                    page_recorded = False
+                    continue
                 reached_end_of_list = True
                 break
 
         # Final honest accounting and coverage classification
         final_snap = self.world.snapshot
-        remaining_visible = (
-            len(find_matching_controls(target_sel, final_snap, geometry=self.world.geometry))
-            if final_snap is not None
-            else 0
+        visible = find_matching_controls(base_sel, final_snap, geometry=self.world.geometry) if final_snap else []
+        remaining_visible = sum(
+            not self.verifier.evaluate(desired, self.world, target_control=c).met for c in visible
         )
+        if stopped_reason is None and not seen_all_keys:
+            stopped_reason = "no_matching_controls"
+            stop_outcome = "withheld"
+            recovery_hint = "Check the screen and selector before continuing."
+
+        if stopped_reason is None and seen_all_keys - handled_keys - already_satisfied_keys:
+            stopped_reason = "unverified_controls"
+            stop_outcome = "failed"
+            recovery_hint = "Some rows could not be verified. Inspect their state before further input."
 
         if stopped_reason in ("max_actions_reached", "max_scrolls_reached"):
             coverage_status: CoverageStatus = "partial_limit"
@@ -548,22 +575,22 @@ class GoalExecutor:
             coverage_status = "stopped_early"
         elif ax_truncated:
             coverage_status = "partial_truncated"
-        elif remaining_visible == 0 and (reached_end_of_list or max_scrolls == 0):
+        elif max_scrolls == 0:
+            coverage_status = "visible_only"
+        elif remaining_visible == 0 and reached_end_of_list:
             coverage_status = "complete"
         else:
             coverage_status = "partial_limit"
 
-        if stopped_reason is None:
-            if changed_count == 0 and len(already_satisfied_keys) > 0 and remaining_visible == 0:
-                overall_outcome: OutcomeStatus = "already_satisfied"
-            elif remaining_visible == 0:
-                overall_outcome = "verified"
-            else:
-                overall_outcome = "failed"
-        elif stopped_reason in ("max_actions_reached", "max_scrolls_reached"):
-            overall_outcome = "failed" if remaining_visible > 0 else "verified"
-        else:
+        overall_outcome: OutcomeStatus
+        if coverage_status == "stopped_early":
             overall_outcome = stop_outcome
+        elif coverage_status != "complete" or remaining_visible:
+            overall_outcome = "failed"
+        elif changed_count == 0:
+            overall_outcome = "already_satisfied"
+        else:
+            overall_outcome = "verified"
 
         result: dict[str, Any] = {
             "op": "set_all",

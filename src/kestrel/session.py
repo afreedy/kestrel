@@ -1974,7 +1974,7 @@ class Session:
             data["executed"] = True
             data["verified"] = has_check and ver_res.met
             data["unverifiable"] = ver_res.unverifiable
-            data["outcome"] = ver_res.outcome if has_check else "verified"
+            data["outcome"] = ver_res.outcome if has_check else "dispatched"
             data["observation_id"] = after_snap.observation_id
             data["resolved"] = {
                 "ref": ctrl.ref,

@@ -540,12 +540,66 @@ class _FakeAlarmDevice:
 
     async def swipe(self, x1, y1, x2, y2, **kwargs):
         self.swipes += 1
-        if self.page_idx < len(self.pages) - 1:
+        if y2 > y1:
+            self.page_idx = max(0, self.page_idx - 1)
+        elif self.page_idx < len(self.pages) - 1:
             self.page_idx += 1
         return {"swiped": True}
 
 
 class TestP1GoalExecutorAndP2P3Features(unittest.IsolatedAsyncioTestCase):
+    async def _list_run(self, target, *, page=0, limit=8, direction="up"):
+        dev = _FakeAlarmDevice()
+        dev.page_idx = page
+        wm, vr = WorldModel(), VerifyRouter()
+        ex = GoalExecutor(world=wm, guard=PreconditionGuard(vr), router=ActionRouter(device=dev),
+                          verifier=vr, recovery=RecoveryEngine(vr))
+        seq = 0
+
+        async def refresh(_need_ocr):
+            nonlocal seq
+            seq += 1
+            wm.ingest_snapshot(dev.current_snapshot(seq, wm.input_generation), screen=_make_screen())
+
+        args = dict(op="set_all", target=target, desired={"checked": False},
+                    max_scrolls=limit, scroll_direction=direction)
+        validate(args)
+        return dev, await ex.execute_set_all(args, refresh=refresh)
+
+    def test_set_all_rejects_single_row_selectors(self):
+        for key, value in (("ref", "s1:2"), ("index", 0)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "goal"):
+                validate(dict(op="set_all", target={"role": "switch", key: value}, desired={"checked": False}))
+
+    async def test_scan_from_middle_and_reverse_with_role_only(self):
+        for page, direction in ((1, "up"), (0, "down")):
+            with self.subTest(direction=direction):
+                dev, result = await self._list_run({"role": "switch"}, page=page, direction=direction)
+                self.assertTrue(result["verified"], result)
+                self.assertFalse(any(row[2] for group in dev.pages for row in group))
+                self.assertEqual(len(dev.taps), 4)
+                self.assertEqual(result["coverage"]["remaining_matching_visible"], 0)
+
+    async def test_no_match_is_not_success(self):
+        dev, result = await self._list_run({"role": "checkbox", "checked": True})
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["error"], "no_matching_controls")
+        self.assertFalse(dev.taps)
+
+    async def test_scroll_cap_includes_rewind(self):
+        dev, result = await self._list_run({"role": "switch"}, page=1, limit=1)
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["coverage"]["status"], "partial_limit")
+        self.assertEqual(dev.swipes, 1)
+        self.assertFalse(dev.taps)
+
+    async def test_visible_only_is_not_whole_list(self):
+        dev, result = await self._list_run({"role": "switch"}, limit=0)
+        self.assertEqual(result["coverage"]["status"], "visible_only")
+        self.assertFalse(result["verified"])
+        self.assertEqual(dev.swipes, 0)
+        self.assertEqual(result["coverage"]["remaining_matching_visible"], 0)
+
     async def test_set_all_turns_off_all_alarms_across_pages_with_honest_coverage(self):
         dev = _FakeAlarmDevice()
         wm = WorldModel()

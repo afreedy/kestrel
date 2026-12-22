@@ -464,14 +464,14 @@ SCHEMA = obj(
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
         "capture": string("Omit for default Mirror video on USB and Wi-Fi. Mirror blocks the camera and microphone, so use still for camera, microphone, playback or call steps. Passing a different value switches the open session in place. Still cannot type or drag.", enum=["video", "still"]),
         "close": BOOL,
-        "scope": string("Optional app/screen scope for goal or set_all (e.g. Clock.Alarms)", 128),
+        "scope": string("Routing hint only, not a screen guard. Verify the app first.", 128),
         "goal_action": string("Action kind for op=goal", enum=["tap", "type"]),
         "target": TARGET_SELECTOR_SCHEMA,
         "precondition": TYPED_CONDITION_SCHEMA,
         "postcondition": TYPED_CONDITION_SCHEMA,
         "desired": TYPED_CONDITION_SCHEMA,
         "max_actions": num(1, 32, "integer", "set_all only. Hard action cap for bounded list goals"),
-        "max_scrolls": num(0, 16, "integer", "Hard scroll cap for set_all list goals"),
+        "max_scrolls": num(0, 16, "integer", "Total swipes including finding the starting edge. Zero covers visible rows only."),
         "stop_on_ambiguity": BOOL,
         "scroll_direction": string("Swipe direction while scanning a list in set_all", enum=["up", "down"]),
         "verify_timeout_s": num(0, 10, "number", "Condition wait timeout in seconds for goal verification"),
@@ -719,8 +719,12 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         desired = args.get("desired")
         if not isinstance(target, dict) or not target:
             raise ValueError("set_all requires a non-empty target selector")
+        if "ref" in target or "index" in target:
+            raise ValueError("set_all cannot use a snapshot ref or index across rows. Use goal instead.")
         if not isinstance(desired, dict) or not desired:
             raise ValueError("set_all requires a non-empty desired postcondition")
+        if "checked" in target and target["checked"] == desired.get("checked"):
+            raise ValueError("Omit target.checked or select the opposite of desired.checked")
         if "region" in target:
             validate_box("target.region", target["region"], geometry=geometry)
         for key in ("label", "exact_label", "within"):

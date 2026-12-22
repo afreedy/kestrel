@@ -46,6 +46,10 @@ UNLOCKED = {"lockScreenVisible": False, "standByVisible": False}
 
 
 class Fingerprint(unittest.TestCase):
+    def test_engine_modules_are_fingerprinted(self):
+        modules = {p.name for p in kestrel_config.ROOT.glob("*.py")} - {"__main__.py"}
+        self.assertFalse(modules.difference(kestrel_config.SOURCES))
+
     def test_warm_calls_skip_hashing_until_a_file_changes(self):
         self.assertEqual(kestrel_config.build_id(), kestrel_config.BUILD)
         with patch("pathlib.Path.read_bytes", side_effect=AssertionError("rehashed")):

@@ -1,8 +1,8 @@
 # Checking that agents use the world model
 
-Kestrel routes plain label taps, label typing and coordinate taps through the accessibility world model whenever the screen exposes one. Agents don't have to pick `ref`, `goal` or `set_all` to get typed verification, though those ops still do more. Every result says which path ran:
+Kestrel can route ordinary label taps, label typing and coordinate taps through accessibility. Explicit refs, goals and focused typing may omit `routed`.
 
-- `routed: "ax"` means Kestrel resolved the target in the AX tree, revalidated it and verified the result there.
+- `routed: "ax"` means Kestrel chose the accessibility path. Check `verified` and the verification evidence separately. An unchecked tap reports `dispatched`.
 - `routed: "ocr:<reason>"` means it stayed on the OCR path, and the reason says why. For example, `target_not_found`, `ambiguous_target`, `no_control_at_point`, `review_label`, `args` or `no_ax_controls`.
 - A batch result also carries `routed: {"ax": n, "ocr": m}`.
 
@@ -19,7 +19,7 @@ python scripts/adoption_report.py --since-minutes 30
 python scripts/adoption_report.py --build 0.1.0-alpha.1+<id> --json
 ```
 
-`world_model_share` is the fraction of input steps (tap, type, goal, set_all) that went through the world model. That includes steps where the agent chose a ref, goal or set_all, and steps Kestrel routed for it.
+`world_model_share` is the fraction of attempted input steps (tap, type, goal, set_all) that went through the world model. That includes steps where the agent chose a ref, goal or set_all, and steps Kestrel routed for it.
 
 ## Prompts
 
@@ -34,6 +34,7 @@ Run each in a fresh chat for each model you care about, then run the report for 
 Things to check:
 
 - `world_model_share` should be high in Apple apps. A low share with many `ocr:no_control_at_point` reasons means agents are tapping blank space or custom views.
-- Prompts 1 and 3 should show `set_all`. A run of `xy` taps on checkboxes means the guidance didn't land for that model.
+- Prompt 1 should use `set_all`. Require complete coverage and verified results. Check all six rows.
+- Use test alarms for prompt 3. Identify the earliest alarm first, use individual goals for the others and confirm the exempt alarm is unchanged. A blanket `set_all` fails this test.
 - `errors` should not include `message` repeatedly. That usually means validator rejections the guidance should prevent.
 - Separate offline results from device results when you report. The log only covers calls made through the stdio server.
