@@ -682,6 +682,7 @@ class Session:
         self.search = None
         self.progress = None
         self.proof = None
+        self._ax_proof = None
         self.lessons = Lessons()
         self.history = []
         self.device.interactive_mode = True
@@ -956,6 +957,69 @@ class Session:
             return await asyncio.to_thread(video.screen, since_ns)
         return await asyncio.to_thread(video.screen, since_ns, timeout)
 
+    def _uses_lazy_video(self) -> bool:
+        video = getattr(self.device, "video", None)
+        return (
+            isinstance(video, Video)
+            and bool(getattr(video, "lazy_ocr", False))
+            and getattr(video, "still", False) is not True
+            and os.getenv("KESTREL_LAZY_OCR", "1") != "0"
+        )
+
+    async def _raw_screen(self, since_ns=None, timeout=None):
+        """Grab a frame-backed Screen without running Vision OCR when lazy OCR is enabled."""
+        video = self.device.video
+        if self._uses_lazy_video():
+            return await asyncio.to_thread(video.raw_screen, since_ns, timeout)
+        if since_ns is None:
+            return await asyncio.to_thread(video.screen)
+        return await self._next_screen(since_ns, timeout)
+
+    async def _ensure_ocr_screen(self, screen):
+        """Lazily run Vision OCR on a raw Screen only when an OCR fallback or overlay check needs it."""
+        if screen is None or getattr(screen, "ocr_ran", True):
+            return screen
+        video = self.device.video
+        frame = getattr(screen, "frame", None)
+        if isinstance(video, Video) and frame is not None:
+            return await asyncio.to_thread(video.recognize_frame, frame)
+        return await asyncio.to_thread(video.screen)
+
+    def _screen_with_ax_update(self, snap: ScreenSnapshot, ctrl, fresh_node) -> ScreenSnapshot:
+        """Build a lightweight updated ScreenSnapshot from a single-RTT AX attribute read."""
+        from dataclasses import replace as _replace
+        from .snapshot import _distinct_value_vs_placeholder
+
+        val, ph, val_is_ph = _distinct_value_vs_placeholder(
+            fresh_node.value, fresh_node.placeholder, fresh_node.label
+        )
+        updated_ctrl = _replace(
+            ctrl,
+            value=None if ctrl.secure else val,
+            placeholder=ph,
+            value_matches_placeholder=val_is_ph,
+            enabled=fresh_node.enabled if fresh_node.enabled is not None else ctrl.enabled,
+            visible=fresh_node.visible if fresh_node.visible is not None else ctrl.visible,
+            focused=fresh_node.focused if fresh_node.focused is not None else ctrl.focused,
+            selected=fresh_node.selected if fresh_node.selected is not None else ctrl.selected,
+            ax_node=fresh_node,
+        )
+        new_controls = tuple(updated_ctrl if c.ref == ctrl.ref else c for c in snap.controls)
+        now_ns = time.monotonic_ns()
+        new_ts = dict(snap.timestamps)
+        new_ts["built_ns"] = now_ns
+        new_ts["ax_arrived_ns"] = now_ns
+        seq = self.refs.next_seq()
+        return _replace(
+            snap,
+            observation_id=f"s{seq}",
+            observation_seq=seq,
+            input_generation=self._input_generation,
+            frame_id=self.token,
+            controls=new_controls,
+            timestamps=new_ts,
+        )
+
     async def _wait_screen(self, screen, check, timeout_s):
         """Return the first screen passing `check` within `timeout_s`, else the newest seen."""
         deadline = time.monotonic() + max(0.0, timeout_s)
@@ -1004,10 +1068,18 @@ class Session:
         # A vision-only observation or an empty transition is not evidence that an
         # entire app lacks accessibility. Never carry it across screens.
         arrived = (snap.timestamps.get("ax_arrived_ns") if snap else None) or 0
+        max_cache_ms = getattr(self.live_ax, "quiet_subscription_ms", self.live_ax.stale_subscription_ms)
+        vis_state = self.world.visual_state
+        cache_window_ms = (
+            max_cache_ms
+            if (vis_state is not None and vis_state.input_generation == self._input_generation and vis_state.stable)
+            else self.live_ax.stale_subscription_ms
+        )
+        screen = None
         if (snap is None or snap.input_generation != self._input_generation
                 or not _has_ax_controls(snap)
-                or time.monotonic_ns() - arrived > self.live_ax.stale_subscription_ms * 1e6):
-            screen = await asyncio.to_thread(b.video.screen)
+                or time.monotonic_ns() - arrived > cache_window_ms * 1e6):
+            screen = await self._raw_screen()
             snap, ax_error = await self._build_structured_snapshot(screen, view="elements")
         if not _has_ax_controls(snap):
             if ax_error:
@@ -1021,6 +1093,10 @@ class Session:
                 return a, "ocr:source_disagreement"
             if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
                 return a, "ocr:review_label"
+            if not ctrl.label and self.previous is not None and not getattr(self.previous, "ocr_ran", True):
+                prev_ocr = await self._ensure_ocr_screen(self.previous)
+                if any(needs_review(l.text) for l in overlapping_lines(prev_ocr, point, pad=8)):
+                    return a, "ocr:review_label"
             routed = {k: v for k, v in a.items() if k not in ("x", "y", "frame")}
             # Tap the agent's exact point. A row's center can do something different from its checkbox.
             routed.update(ref=ctrl.ref, _auto_routed=True, _tap_point=point, _frame_guard=True)
@@ -1042,7 +1118,19 @@ class Session:
 
             # A chat or feed can have a large, truncated explicit tree. Its
             # visible composer may exist only in the subscription's compact tree.
-            field = _field_for_hint(snap, self.world.latest_screen, label, region)
+            # Unlabeled editable fields need a lazy OCR check to match their placeholder hint.
+            hint_screen = self.world.latest_screen
+            if hint_screen is not None and not getattr(hint_screen, "ocr_ran", True):
+                has_unlabeled = any(
+                    c.source in ("ax", "fused")
+                    and c.role in _EDITABLE_ROLES
+                    and not c.label
+                    and c.visible is not False
+                    for c in snap.controls
+                )
+                if has_unlabeled:
+                    hint_screen = await self._ensure_ocr_screen(hint_screen)
+            field = _field_for_hint(snap, hint_screen, label, region)
             if field is not None:
                 routed = {k: v for k, v in a.items() if k not in ("label", "frame", "_menu_label", "_anticipated")}
                 routed.update(ref=field.ref, _auto_routed=True, _visual_hint=label)
@@ -1107,13 +1195,19 @@ class Session:
         encoded = {} if self._defer_image else {"jpeg": base64.b64encode(screen.frame.jpeg).decode()}
         stages["encode_ms"] = round(1000 * (time.monotonic() - t), 2)
         geom = resolve_geometry(screen, self.geometry)
+        ocr_ran = getattr(screen, "ocr_ran", True)
+        if ocr_ran:
+            warnings = workflow.visible_state(screen) if screen.lines else ["no_readable_text"]
+        else:
+            snap_int = list(self.world.snapshot.interruptions) if self.world.snapshot is not None else []
+            warnings = snap_int
         return {
             "stages": stages,
             "frame": self.token,
             "session": self.session_id,
             "received_ns": screen.arrived_ns,
             "launch_hint": self.last_launch,
-            "warnings": workflow.visible_state(screen) if screen.lines else ["no_readable_text"],
+            "warnings": warnings,
             "size": [geom.width, geom.height],
             "point_scale": geom.point_scale,
             "ms": round(1000 * (time.monotonic() - start)),
@@ -1468,19 +1562,57 @@ class Session:
             return out
         b.phase = "preflight"
         proof, self.proof = self.proof, None
+        ax_proof, self._ax_proof = self._ax_proof, None
         pending, self.search = self.search, None
+        ax_scoped_verified = False
         if a.get("_reviewed_frame"):
             if self.token != a["_reviewed_frame"] or self.previous is None:
                 return await self.withheld("stale_frame", start)
             from .targeting import same_content
-            current = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+            sig_review = tuple(a.get(k) for k in ("field_box", "context_box", "guard", "text", "x", "y"))
             scoped_review = (op == "tap" and "field_box" in a and a.get("_engine_approved")
                              and readback.header_scope(self.previous, a))
-            unchanged = (readback.stable_header(self.previous, current, a) if scoped_review
-                         else same_content(self.previous, current))
-            if (not unchanged
-                    or set(workflow.visible_state(current)) & {"authentication", "interruption"}):
-                return await self.withheld("approval_context_changed", start)
+            ax_proof_match = (
+                op == "tap"
+                and "field_box" in a
+                and ax_proof is not None
+                and ax_proof[0] == self.token
+                and ax_proof[1] == sig_review
+            )
+            if ax_proof_match:
+                _, _, proof_ctrl, proof_snap = ax_proof
+                current_raw = await self._raw_screen(time.monotonic_ns())
+                rsd_rev = getattr(getattr(b, "info", None), "rsd", None)
+                fresh_field = None
+                if (
+                    proof_ctrl is not None
+                    and proof_ctrl.ax_node is not None
+                    and proof_ctrl.ax_node.translation is not None
+                    and rsd_rev is not None
+                ):
+                    fresh_field, _ = await self.ax_reader.read_element_state(
+                        rsd_rev, proof_ctrl.ax_node, timeout_s=1.2
+                    )
+                ax_check = readback.protected_target_ax(
+                    self.previous, current_raw, a, proof_snap, fresh_field=fresh_field
+                )
+                if isinstance(ax_check, Miss) and ax_check.reason == "ax_unavailable":
+                    current_ocr = await self._ensure_ocr_screen(current_raw)
+                    prev_ocr = await self._ensure_ocr_screen(self.previous)
+                    ax_check = readback.protected_target_ax(
+                        prev_ocr, current_ocr, a, proof_snap, fresh_field=fresh_field
+                    )
+                if isinstance(ax_check, Miss):
+                    return await self.withheld("approval_context_changed", start)
+                ax_scoped_verified = True
+            else:
+                current = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+                prev_for_review = await self._ensure_ocr_screen(self.previous)
+                unchanged = (readback.stable_header(prev_for_review, current, a) if scoped_review
+                             else same_content(prev_for_review, current))
+                if (not unchanged
+                        or set(workflow.visible_state(current)) & {"authentication", "interruption"}):
+                    return await self.withheld("approval_context_changed", start)
         if op in ("launch", "control"):
             self.lessons.launch(None)
         elif op in ("tap", "type", "swipe"):
@@ -1596,8 +1728,73 @@ class Session:
             if not self.token or self.token != a.get("frame") or in_batch:
                 return await self.withheld("stale_frame", start)
             if op == "verify_field":
-                current = await asyncio.to_thread(b.video.screen)
-                checked = readback.protected_target(prev_screen, current, a)
+                rsd_vf = getattr(getattr(b, "info", None), "rsd", None)
+                current_raw = await self._raw_screen()
+                ax_checked = None
+                ax_snap = None
+                field_ctrl = None
+                fresh_field = None
+                if rsd_vf is not None and getattr(b.video, "still", False) is not True:
+                    cached_snap = self.refs.latest
+                    arrived_vf = (cached_snap.timestamps.get("ax_arrived_ns") if cached_snap else None) or 0
+                    if (
+                        cached_snap is not None
+                        and cached_snap.input_generation == self._input_generation
+                        and _has_ax_controls(cached_snap)
+                        and time.monotonic_ns() - arrived_vf <= 2_000_000_000
+                    ):
+                        ax_snap = cached_snap
+                    else:
+                        ax_snap, _ = await self._build_structured_snapshot(current_raw, view="elements")
+                    if ax_snap is not None and _has_ax_controls(ax_snap):
+                        field_ctrl = readback.ax_field_control(ax_snap, a["field_box"], geometry=geom)
+                        if (
+                            field_ctrl is not None
+                            and field_ctrl.ax_node is not None
+                            and field_ctrl.ax_node.translation is not None
+                        ):
+                            fresh_field, _ = await self.ax_reader.read_element_state(
+                                rsd_vf, field_ctrl.ax_node, timeout_s=1.2
+                            )
+                        ax_checked = readback.protected_target_ax(
+                            prev_screen, current_raw, a, ax_snap, fresh_field=fresh_field
+                        )
+                        if not isinstance(ax_checked, Miss):
+                            self.lessons.record(current_raw, a, None)
+                            data = await self.snapshot(current_raw, start)
+                            self.proof = (self.token, signature)
+                            self._ax_proof = (self.token, signature, field_ctrl, ax_snap)
+                            return dict(
+                                data,
+                                executed=False,
+                                verified=True,
+                                evidence="field_and_control_stable",
+                                verify_source="ax_state",
+                            )
+                        if ax_checked.reason != "ax_unavailable":
+                            self.lessons.record(current_raw, a, ax_checked.reason)
+                            return await self.withheld(ax_checked.reason, start, args=a)
+                # Lazy OCR fallback when AX lacks the field value or header anchor.
+                current = await self._ensure_ocr_screen(current_raw)
+                prev_ocr = await self._ensure_ocr_screen(prev_screen)
+                if ax_snap is not None and field_ctrl is not None:
+                    # AX has the field, only header anchor needed OCR; still trust AX for draft text.
+                    ax_retry = readback.protected_target_ax(
+                        prev_ocr, current, a, ax_snap, fresh_field=fresh_field
+                    )
+                    if not isinstance(ax_retry, Miss):
+                        self.lessons.record(current, a, None)
+                        data = await self.snapshot(current, start)
+                        self.proof = (self.token, signature)
+                        self._ax_proof = (self.token, signature, field_ctrl, ax_snap)
+                        return dict(
+                            data,
+                            executed=False,
+                            verified=True,
+                            evidence="field_and_control_stable",
+                            verify_source="ax_state",
+                        )
+                checked = readback.protected_target(prev_ocr, current, a)
                 self.lessons.record(current, a, checked.reason if isinstance(checked, Miss) else None)
                 if isinstance(checked, Miss):
                     return await self.withheld(checked.reason, start, args=a)
@@ -1607,6 +1804,56 @@ class Session:
             approved = bool(a.get("_engine_approved")) if self.require_engine_approval else bool(a.get("_engine_approved") or a.get("authorized"))
             if not a.get("strict") or not approved or proof != (self.token, signature):
                 return await self.withheld("field_verification_required", start)
+            if (
+                scoped
+                and ax_proof is not None
+                and ax_proof[0] == self.token
+                and ax_proof[1] == signature
+            ):
+                if not ax_scoped_verified:
+                    _, _, proof_ctrl, proof_snap = ax_proof
+                    current_raw = await self._raw_screen(time.monotonic_ns())
+                    rsd_tap = getattr(getattr(b, "info", None), "rsd", None)
+                    fresh_field = None
+                    if (
+                        proof_ctrl is not None
+                        and proof_ctrl.ax_node is not None
+                        and proof_ctrl.ax_node.translation is not None
+                        and rsd_tap is not None
+                    ):
+                        fresh_field, _ = await self.ax_reader.read_element_state(
+                            rsd_tap, proof_ctrl.ax_node, timeout_s=1.2
+                        )
+                    ax_check = readback.protected_target_ax(
+                        prev_screen, current_raw, a, proof_snap, fresh_field=fresh_field
+                    )
+                    if isinstance(ax_check, Miss) and ax_check.reason == "ax_unavailable":
+                        current_ocr = await self._ensure_ocr_screen(current_raw)
+                        prev_ocr = await self._ensure_ocr_screen(prev_screen)
+                        ax_check = readback.protected_target_ax(
+                            prev_ocr, current_ocr, a, proof_snap, fresh_field=fresh_field
+                        )
+                    if isinstance(ax_check, Miss):
+                        return await self.withheld(ax_check.reason, start, args=a)
+                self.input_guard.begin_touch("hid")
+                self._note_input_dispatched("verified_tap_ax")
+                if hasattr(b, "tap_fast"):
+                    timing = await b.tap_fast(a["x"], a["y"])
+                else:
+                    timing = await b.tap(a["x"], a["y"], guard=lambda _s: True, ready=lambda _s: True)
+                if self._uses_lazy_video():
+                    await asyncio.sleep(0.25)
+                post_screen = await self._raw_screen(time.monotonic_ns())
+                data = await self.snapshot(post_screen, start, timing)
+                data.update(
+                    executed=True,
+                    verified=False,
+                    outcome="check_separately_do_not_replay",
+                    evidence="unchecked",
+                    resolved={"point": [a["x"], a["y"]], "method": "scoped_point_ax"},
+                )
+                self.history = (self.history + [{"op": "tap", "frame": self.token, "verified": False}])[-12:]
+                return data
         fast_mode = bool(a.get("fast", os.getenv("KESTREL_SPEED", "fast").lower() != "strict")) and not a.get("strict")
         if op == "observe" and a.get("view") in ("elements", "changes_since", "combined") and not any(
             a.get(k) for k in ("expect", "absent", "require", "changed", "stable_ms", "any_of", "verify_box")
@@ -1630,8 +1877,18 @@ class Session:
                 ax_task = self.live_ax.get_fresh_tree(
                     rsd, self.world, transport="unknown", geometry=geom, mode=mode
                 )
-                vis_task = asyncio.to_thread(b.video.screen)
+                vis_task = self._raw_screen()
                 (ax_tree, ax_fallback), screen = await asyncio.gather(ax_task, vis_task)
+                if screen is not None and not getattr(screen, "ocr_ran", True):
+                    self.world.ingest_frame(
+                        screen,
+                        capture_mode=self.capture_manager.current_mode,
+                        ocr_ran=False,
+                        rebuild_snapshot=False,
+                    )
+                    ax_sparse = ax_tree is None or len(ax_tree.nodes) <= 3
+                    if ax_sparse or self.world.needs_lazy_ocr() == "unexpected_banner_pixels":
+                        screen = await self._ensure_ocr_screen(screen)
             else:
                 ax_tree, ax_fallback = None, None
                 screen = await asyncio.to_thread(b.video.screen)
@@ -1688,6 +1945,54 @@ class Session:
                 data.pop("jpeg", None)
             return data
 
+        if (
+            op == "observe"
+            and not a.get("view")
+            and not any(
+                a.get(k)
+                for k in (
+                    "expect",
+                    "absent",
+                    "require",
+                    "changed",
+                    "stable_ms",
+                    "any_of",
+                    "verify_box",
+                    "collect",
+                    "mask_top",
+                    "source_box",
+                )
+            )
+            and self._uses_lazy_video()
+        ):
+            since_obs = observe_since if observe_since is not None else (
+                time.monotonic_ns() if self._in_batch else None
+            )
+            raw_obs = await self._raw_screen(since_obs)
+            self.world.ingest_frame(
+                raw_obs,
+                capture_mode=self.capture_manager.current_mode,
+                ocr_ran=False,
+                rebuild_snapshot=False,
+            )
+            if self.world.needs_lazy_ocr() == "unexpected_banner_pixels":
+                raw_obs = await self._ensure_ocr_screen(raw_obs)
+                self.world.ingest_frame(
+                    raw_obs,
+                    capture_mode=self.capture_manager.current_mode,
+                    ocr_ran=True,
+                    rebuild_snapshot=False,
+                )
+            prev_defer = self._defer_image
+            if a.get("include_image") is False:
+                self._defer_image = True
+            try:
+                data = await self.snapshot(raw_obs, start)
+            finally:
+                self._defer_image = prev_defer
+            data.update(executed=False, verified=False, evidence="unchecked")
+            return data
+
         if op == "set_all":
             goal_res = await self.goal_executor.execute_set_all(
                 a,
@@ -1727,7 +2032,7 @@ class Session:
             t_snap = time.monotonic()
             active_snap = self.refs.latest
             if active_snap is None or active_snap.input_generation != self._input_generation:
-                current_vis = await asyncio.to_thread(b.video.screen)
+                current_vis = await self._raw_screen()
                 active_snap, _ = await self._build_structured_snapshot(current_vis, view="elements")
             snap_ms = (time.monotonic() - t_snap) * 1000.0
             if set(active_snap.interruptions) & {"authentication_prompt", "system_alert"}:
@@ -1834,15 +2139,17 @@ class Session:
             # targets; skip redundant 3-RTT check on fresh non-consequential snapshots in fast mode.
             t_reval = time.monotonic()
             rsd = getattr(getattr(b, "info", None), "rsd", None)
-            snap_age_s = (time.monotonic_ns() - int(active_snap.timestamps.get("built_ns", 0))) / 1e9 if active_snap.timestamps.get("built_ns") else 999.0
+            snap_ts = active_snap.timestamps.get("ax_arrived_ns") or active_snap.timestamps.get("built_ns")
+            snap_age_s = (time.monotonic_ns() - int(snap_ts)) / 1e9 if snap_ts else 999.0
             need_reval = bool(
                 is_consequential
                 or ctrl.can_recheck_ax
+                or a.get("_visual_hint")
                 or a.get("strict")
                 or a.get("revalidate")
                 or not fast_mode
-                or a.get("ref")
-                or snap_age_s > 5.0
+                or (a.get("ref") and not a.get("_auto_routed"))
+                or snap_age_s > 2.0
             )
             if ctrl.can_recheck_ax and (ctrl.ax_node is None or rsd is None):
                 return await self.withheld("source_disagreement", start, args=a)
@@ -1875,30 +2182,48 @@ class Session:
                     return out
             reval_ms = (time.monotonic() - t_reval) * 1000.0
 
-            current = await asyncio.to_thread(b.video.screen)
-            if set(workflow.visible_state(current)) & {"authentication", "interruption", "permission"}:
-                return await self.withheld("interruption_blocked", start)
-            if a.get("guard") and not workflow.has(current, a["guard"]):
-                return await self.withheld("guard_changed", start)
-            if a.get("_visual_hint"):
-                field = _field_for_hint(active_snap, current, a["_visual_hint"],
-                                        parse_region(a.get("region"), geometry=geom))
-                if field is not ctrl:
+            current = await self._raw_screen()
+            if not getattr(current, "ocr_ran", True):
+                self.world.ingest_frame(
+                    current,
+                    capture_mode=self.capture_manager.current_mode,
+                    ocr_ran=False,
+                    rebuild_snapshot=False,
+                )
+                need_pre_ocr = bool(
+                    a.get("guard")
+                    or a.get("_visual_hint")
+                    or a.get("_frame_guard")
+                    or self.world.needs_lazy_ocr(ctrl) in ("unexpected_banner_pixels", "target_pixels_changed")
+                )
+                if need_pre_ocr:
+                    current = await self._ensure_ocr_screen(current)
+            if getattr(current, "ocr_ran", True):
+                if set(workflow.visible_state(current)) & {"authentication", "interruption", "permission"}:
+                    return await self.withheld("interruption_blocked", start)
+                if a.get("guard") and not workflow.has(current, a["guard"]):
                     return await self.withheld("guard_changed", start)
-            if a.get("_frame_guard") and self.previous is not None:
-                tx, ty = a["_tap_point"]
-                if not guard_for(self.previous, {"op": "tap", "x": tx, "y": ty}, geometry=geom)(current):
-                    return await self.withheld("guard_changed", start)
-            if not a.get("_engine_approved") and any(
-                needs_review(line.text) for line in overlapping_lines(current, sem_res.point, pad=8)
-            ):
-                return await self.withheld("separate_authorization_required", start)
+                if a.get("_visual_hint"):
+                    field = _field_for_hint(active_snap, current, a["_visual_hint"],
+                                            parse_region(a.get("region"), geometry=geom))
+                    if field is not ctrl:
+                        return await self.withheld("guard_changed", start)
+                if a.get("_frame_guard") and self.previous is not None:
+                    tx, ty = a["_tap_point"]
+                    prev_fg = await self._ensure_ocr_screen(self.previous)
+                    if not guard_for(prev_fg, {"op": "tap", "x": tx, "y": ty}, geometry=geom)(current):
+                        return await self.withheld("guard_changed", start)
+                if not a.get("_engine_approved") and any(
+                    needs_review(line.text) for line in overlapping_lines(current, sem_res.point, pad=8)
+                ):
+                    return await self.withheld("separate_authorization_required", start)
             plan = None
             if op == "type":
-                try:
-                    check_typing_target(current, sem_res.point)
-                except GuardMiss:
-                    return await self.withheld("handoff_required", start)
+                if getattr(current, "ocr_ran", True):
+                    try:
+                        check_typing_target(current, sem_res.point)
+                    except GuardMiss:
+                        return await self.withheld("handoff_required", start)
                 # Plan and refuse before marking input so a withheld type leaves no phantom generation.
                 plan = plan_text_entry(
                     text=a.get("text", ""),
@@ -1974,22 +2299,41 @@ class Session:
                 }
                 return data
             # Fast input leaves b.last pointing at a pre-action screen.
-            after_vis = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+            after_vis = await self._raw_screen(time.monotonic_ns())
             # Plain-text expectations keep the OCR engine's exact-line semantics and wait on the
-            # stream like a label tap does. Routed typing is verified like the OCR type path.
+            # stream like a label tap does. Routed typing verifies via single-RTT AX first.
             text_expect = isinstance(expect_val, str)
             routed_type = op == "type" and bool(a.get("_auto_routed")) and expect_val is None and plan is not None
             has_check = expect_val is not None or routed_type
             wait_s = self._remaining(a.get("wait_ms", 2500) / 1000)
             text_ok = None
             early_ax = False
-            if text_expect or routed_type:
+            probe_snap = None
+            if routed_type and ctrl.ax_node is not None and ctrl.ax_node.translation is not None and rsd is not None:
+                # Single-RTT element attribute read (~100 ms) instead of a full 400-node AX snapshot + OCR.
+                for poll_idx in range(2):
+                    fresh_el, _ = await self.ax_reader.read_element_state(rsd, ctrl.ax_node, timeout_s=1.2)
+                    if fresh_el is not None and fresh_el.value is not None and fresh_el.value == plan.expected_final_value:
+                        early_ax = True
+                        probe_snap = self._screen_with_ax_update(active_snap, ctrl, fresh_el)
+                        self.refs.record(probe_snap)
+                        self.world.ingest_snapshot(
+                            probe_snap,
+                            screen=after_vis,
+                            capture_mode=self.capture_manager.current_mode,
+                        )
+                        break
+                    if poll_idx == 0 and not self.stop_reason():
+                        await asyncio.sleep(0.18)
+            if (text_expect or routed_type) and not early_ax:
+                after_vis = await self._ensure_ocr_screen(after_vis)
+                before_ocr = await self._ensure_ocr_screen(current)
                 type_args = {"op": "type", "text": plan.text} if routed_type else None
 
                 def _text_check(screen_now):
                     if text_expect:
-                        return workflow.expect_seen(screen_now, expect_val, current)
-                    return readback.typed_value(current, screen_now, type_args, (pt_x, pt_y))
+                        return workflow.expect_seen(screen_now, expect_val, before_ocr)
+                    return readback.typed_value(before_ocr, screen_now, type_args, (pt_x, pt_y))
 
                 if routed_type and not _text_check(after_vis):
                     # The AX value is the strongest evidence for typed text. Check it before waiting on OCR.
@@ -2008,8 +2352,17 @@ class Session:
                 self._defer_image = prev_defer
             # Keep a confirmed AX readback. A second poll can lose the evidence
             # if the field closes or the connection times out.
-            if early_ax and post_view is None:
+            if early_ax and probe_snap is not None and post_view is None:
                 after_snap, ax_fb = probe_snap, None
+            elif not need_post_ax and not has_check and post_view is None:
+                after_snap, ax_fb = active_snap, None
+                self.world.ingest_frame(
+                    after_vis,
+                    frame_id=self.token,
+                    capture_mode=self.capture_manager.current_mode,
+                    ocr_ran=getattr(after_vis, "ocr_ran", True),
+                    rebuild_snapshot=False,
+                )
             else:
                 after_snap, ax_fb = await self._build_structured_snapshot(
                     after_vis,

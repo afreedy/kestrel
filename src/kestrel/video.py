@@ -163,8 +163,9 @@ class Video:
     IDLE_AFTER_S = 2.0
     IDLE_INTERVAL_S = 0.35
 
-    def __init__(self, geometry: ScreenGeometry = DEFAULT_GEOMETRY, on_frame=None):
+    def __init__(self, geometry: ScreenGeometry = DEFAULT_GEOMETRY, on_frame=None, *, lazy_ocr: bool = False):
         self.geometry = geometry
+        self.lazy_ocr = bool(lazy_ocr)
         self._changed = Condition()
         self._frame = None
         self._error = None
@@ -176,6 +177,10 @@ class Video:
         self.throttled = 0
         self._waiting = 0
         self._demand_at = time.monotonic()
+        self._lazy_lock = Condition()
+        self._lazy_thumb = None
+        self._lazy_frame = None
+        self._lazy_lines = None
 
     def add_frame_listener(self, callback):
         """Attach a non-blocking preview/observer callback invoked on each published frame."""
@@ -331,8 +336,62 @@ class Video:
                 self._error = self._error or error
                 self._changed.notify_all()
 
+    def raw_screen(self, since_ns=None, timeout=None):
+        """Return a frame-backed Screen without running Vision OCR."""
+        if since_ns is None:
+            frame = self.latest_frame(timeout=timeout)
+        else:
+            frame = self.after(since_ns, timeout=timeout)
+        return Screen(frame, (), 0.0, geometry=frame.geometry, ocr_ran=False)
+
+    def recognize_frame(self, frame, ocr=None):
+        """Run Vision OCR lazily on one frame, reusing cached lines on unchanged pixels."""
+        ocr_fn = recognize if ocr is None else ocr
+        with self._lazy_lock:
+            try:
+                cur_thumb = frame.thumb
+            except Exception:
+                cur_thumb = None
+            if (
+                cur_thumb is not None
+                and self._lazy_thumb is not None
+                and self._lazy_frame is not None
+                and frame.geometry == self._lazy_frame.geometry
+                and (cur_thumb is self._lazy_thumb or frame_max_diff(self._lazy_thumb, cur_thumb) <= _STATIC_MAX_DIFF)
+            ):
+                lines, ms = self._lazy_lines, 0.0
+                self.skipped += 1
+            elif (
+                cur_thumb is not None
+                and self._lazy_thumb is not None
+                and self._lazy_frame is not None
+                and indicator_only(self._lazy_frame, frame, self._lazy_lines)
+            ):
+                lines, ms = self._lazy_lines, 0.0
+                self._lazy_thumb = cur_thumb
+                self.skipped += 1
+            else:
+                start = time.perf_counter()
+                lines = self._run_ocr(ocr_fn, frame)
+                ms = (time.perf_counter() - start) * 1000
+                self._lazy_thumb = cur_thumb
+                self._lazy_frame = frame
+                self._lazy_lines = lines
+            screen = Screen(frame, lines, ms, geometry=frame.geometry, ocr_ran=True)
+            with self._changed:
+                self._screen = screen
+                self.recognized += 1
+                self._changed.notify_all()
+            return screen
+
     def screen(self, since_ns=None, timeout=None):
         """Newest recognized screen from a frame that arrived after `since_ns`."""
+        if self.lazy_ocr:
+            if since_ns is None:
+                frame = self.latest_frame(timeout=timeout)
+            else:
+                frame = self.after(since_ns, timeout=timeout)
+            return self.recognize_frame(frame)
         since_ns = time.monotonic_ns() if since_ns is None else since_ns
         timeout = self.wait_s if timeout is None else timeout
         deadline = time.monotonic() + timeout
@@ -391,17 +450,19 @@ def _stream_command(source: Path, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -
 def video_session(geometry: ScreenGeometry = DEFAULT_GEOMETRY, on_frame=None):
     """Start only while holding the shared phone operation lock."""
     source = Path(__file__).resolve().parent / "native" / "PhoneStream.swift"
+    lazy = os.getenv("KESTREL_LAZY_OCR", "1") != "0"
     with subprocess.Popen(
         _stream_command(source, geometry=geometry), stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as proc:
-        video = Video(geometry=geometry, on_frame=on_frame)
+        video = Video(geometry=geometry, on_frame=on_frame, lazy_ocr=lazy)
         reader = Thread(target=video.receive, args=(proc.stdout,), daemon=True)
         reader.start()
         try:
             video.after(time.monotonic_ns(), timeout=15).portrait()
-            # Vision loads its model on first use. Keep that out of action timings.
-            Thread(target=video.recognize, daemon=True).start()
-            video.screen(timeout=60)
+            if not lazy:
+                # Vision loads its model on first use. Keep that out of action timings.
+                Thread(target=video.recognize, daemon=True).start()
+                video.screen(timeout=60)
             yield video
         finally:
             proc.stdin.close()
