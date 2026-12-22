@@ -114,6 +114,23 @@ class Layout(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(typed_value(before, after, dict(text="abc"), (130, 728)))
         self.assertFalse(typed_value(before, Screen(None, after.lines[1:]), dict(text="abc"), (130, 728)))
 
+    def test_results_replacing_the_list_do_not_hide_a_landed_value(self):
+        from kestrel.readback import typed_value
+
+        def page(*rows):
+            return Screen(None, tuple(Line(t, (60, y - 8, 140, y + 8), 1) for t, y in rows))
+
+        before = page(("Language", 800), ("About", 300))
+        after = page(("general", 904), ("Language", 920), ("About", 100))
+        self.assertTrue(typed_value(before, after, dict(text="general"), (130, 904)))
+
+    def test_focused_search_field_forgives_the_magnifier_read_as_q(self):
+        from kestrel.readback import field_matches
+
+        screen = Screen(None, (Line("Q wallpaper", (60, 896, 140, 912), 1),))
+        self.assertTrue(field_matches(screen, dict(text="wallpaper"), (130, 904)))
+        self.assertFalse(field_matches(screen, dict(text="wallpaper", label="Name"), (130, 904)))
+
     def test_wait(self):
         s, _ = layout()
         other, _ = layout(noise="2")

@@ -96,7 +96,9 @@ def field_matches(s, a, point):
             group = rows[i:j]
             if nearest in group and complete(group, text):
                 hits.append(group)
-    if not hits and search_field(a) and abs(nearest.center[1] - y) <= 16:
+    # Focused typing names no field, so only forgive the magnifier that OCR reads as Q.
+    magnifier = not a.get("label") and nearest.text.startswith("Q ")
+    if not hits and (search_field(a) or magnifier) and abs(nearest.center[1] - y) <= 16:
         return glyph_value(nearest, text)
     return len(hits) == 1 and not any(l.text == text and l not in hits[0] for l in rows)
 
@@ -475,11 +477,12 @@ def typed_value(before, after, a, point):
     local = _anchor_shift(before, after, point)
     if local and max(map(abs, local)) > 48:
         shift = _layout_shift(before, after)
-        if not shift or any(abs(i - j) > 8 for i, j in zip(local, shift)):
-            return False
-        point = tuple(i + j for i, j in zip(point, local))
-        if field_matches(before, a, point):
-            return False
+        # A consistent shift means the field moved with the layout. Otherwise the content
+        # around it was replaced (search results, a feed) and the field is where it was.
+        if shift and all(abs(i - j) <= 8 for i, j in zip(local, shift)):
+            point = tuple(i + j for i, j in zip(point, local))
+            if field_matches(before, a, point):
+                return False
     return field_matches(after, a, point)
 
 
