@@ -470,7 +470,7 @@ SCHEMA = obj(
         "precondition": TYPED_CONDITION_SCHEMA,
         "postcondition": TYPED_CONDITION_SCHEMA,
         "desired": TYPED_CONDITION_SCHEMA,
-        "max_actions": num(1, 32, "integer", "Hard action cap for bounded goals"),
+        "max_actions": num(1, 32, "integer", "set_all only. Hard action cap for bounded list goals"),
         "max_scrolls": num(0, 16, "integer", "Hard scroll cap for set_all list goals"),
         "stop_on_ambiguity": BOOL,
         "scroll_direction": string("Swipe direction while scanning a list in set_all", enum=["up", "down"]),

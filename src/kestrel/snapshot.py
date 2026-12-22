@@ -424,12 +424,12 @@ def detect_interruptions(
     elif has_sheet:
         modal_state = "sheet"
 
-    # Top banner detection from OCR lines in the top status/banner band
+    # Top banner detection from OCR lines below the status bar (ignore clock, 5G signal, and back-to-app links)
     if screen is not None and hasattr(screen, "lines"):
         geom = getattr(screen, "geometry", DEFAULT_GEOMETRY)
         banner_lines = [
             ln.text for ln in screen.lines
-            if ln.box[1] >= 12 and ln.box[3] <= geom.banner_bottom and len(ln.text.strip()) >= 8
+            if ln.box[1] >= geom.status_bar_height and ln.box[3] <= geom.banner_bottom and len(ln.text.strip()) >= 8
         ]
         if len(banner_lines) >= 2 and modal_state == "none":
             modal_state = "banner"

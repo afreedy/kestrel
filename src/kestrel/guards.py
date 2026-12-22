@@ -236,7 +236,7 @@ class PreconditionGuard:
                     details={"label": ctrl.label},
                 )
             screen = world.latest_screen
-            if screen is not None and point is not None:
+            if screen is not None and hasattr(screen, "lines") and point is not None:
                 for line in overlapping_lines(screen, point, pad=8):
                     if needs_review(line.text):
                         return GuardDecision(

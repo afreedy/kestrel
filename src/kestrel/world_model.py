@@ -326,8 +326,8 @@ class WorldModel:
         snap = None
         if rebuild_snapshot:
             seq = observation_seq if observation_seq is not None else self._next_seq()
-            # Only fuse with visual screen if it matches current generation (or no stale conflict)
-            screen_for_fusion = self._latest_screen
+            # Only fuse with a full OCR Screen (never a raw PixelFrame without .lines)
+            screen_for_fusion = self._latest_screen if hasattr(self._latest_screen, "lines") else None
             snap = build_snapshot(
                 observation_seq=seq,
                 input_generation=self.input_generation,

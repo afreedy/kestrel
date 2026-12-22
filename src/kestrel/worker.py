@@ -88,8 +88,6 @@ class Worker:
             (args.get("op") == "observe" and not args.get("changed"))
             or (args.get("op") == "batch" and args.get("steps") == [{"op": "observe"}])
         )
-        if read and self.proc and args.get("capture") and self.mode != args["capture"]:
-            self.close()
         if self.proc and self.proc.poll() is not None:
             self.needs_screen = True
             if read and self.mode:
@@ -103,6 +101,15 @@ class Worker:
                 data = self._request(dict(args, _retryable_read=True) if read and not attempt else args)
             except (EOFError, BrokenPipeError, ConnectionResetError, TimeoutError):
                 data = {"error": "worker_disconnected", "uncertain": not read, "transport": self.transport}
+            # If the active transport cannot switch capture live (e.g. AVFoundation USB), reopen cleanly on read.
+            if (
+                not attempt
+                and read
+                and args.get("capture")
+                and data.get("error") == "Close the current capture session before switching modes"
+            ):
+                self.close()
+                continue
             if attempt:
                 data["capture_retried"] = True
             dropped = data.get("error") in {
@@ -136,6 +143,8 @@ class Worker:
             self.needs_screen = False
         if self.proc and data.get("transport"):
             self.transport = data["transport"]
+        if self.proc and data.get("capture"):
+            self.mode = data["capture"]
         return data
 
     def _request(self, args: dict) -> dict:

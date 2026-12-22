@@ -48,6 +48,7 @@ from kestrel.targeting import SemanticQuery
 from kestrel.validator import validate
 from kestrel.verifier import TypedCondition, VerifyRouter
 from kestrel.video import PixelFrame, Video
+from kestrel.worker import Worker
 from kestrel.world_model import WorldModel
 
 
@@ -977,6 +978,150 @@ class TestP1GoalExecutorAndP2P3Features(unittest.IsolatedAsyncioTestCase):
             sess.start_live_ax(transport="wifi")
             await asyncio.wait_for(started.wait(), 1.0)
             await sess.aclose()
+
+    async def test_goal_with_raw_pixelframe_no_ocr_works_for_already_satisfied_and_verified(self):
+        """Regression for live smoke test bug: raw PixelFrame has no .lines and must not raise AttributeError."""
+        video = Video(geometry=DEFAULT_GEOMETRY)
+        img = Image.new("RGB", DEFAULT_GEOMETRY.size, (240, 240, 240))
+        frame = PixelFrame(time.monotonic_ns(), img, DEFAULT_GEOMETRY)
+        video.publish(frame)
+        video.screen = Mock(side_effect=lambda *a, **kw: _make_screen())
+
+        dev = _FakeAlarmDevice()
+        dev.video = video
+        dev.info = Mock(rsd=Mock())
+        selected_tab = ["Alarms"]
+
+        async def _tap_tab(x: int, y: int):
+            if x < 130:
+                selected_tab[0] = "World Clock"
+            elif x > 210:
+                selected_tab[0] = "Stopwatch"
+            return {"fast": True}
+
+        dev.tap_fast = _tap_tab
+        sess = Session(dev)
+
+        def _clock_tabs_tree():
+            return AXTreeSnapshot(
+                mode="explicit_snapshot",
+                generation=1,
+                input_generation=sess.world.input_generation,
+                requested_ns=1,
+                arrived_ns=time.monotonic_ns(),
+                latency_ms=10.0,
+                apps=(AXAppInfo(pid=1, bundle_id="com.apple.mobiletimer"),),
+                root_keys=("1:n0",),
+                nodes=(
+                    AXNode(
+                        node_id="n1", key="1:n1", pid=1, app_pid=1, parent_id="n0", children=(), depth=1, path=(0,),
+                        role="header", label=selected_tab[0], enabled=True, visible=True, frame=(20, 120, 180, 40),
+                    ),
+                    AXNode(
+                        node_id="n2", key="1:n2", pid=1, app_pid=1, parent_id="n0", children=(), depth=1, path=(1,),
+                        role="tab", label="World Clock", enabled=True, selected=(selected_tab[0] == "World Clock"),
+                        visible=True, frame=(25, 877, 104, 54), element_data_token=b"tab.wc",
+                    ),
+                    AXNode(
+                        node_id="n3", key="1:n3", pid=1, app_pid=1, parent_id="n0", children=(), depth=1, path=(2,),
+                        role="tab", label="Alarms", enabled=True, selected=(selected_tab[0] == "Alarms"),
+                        visible=True, frame=(120, 877, 104, 54), element_data_token=b"tab.alarms",
+                    ),
+                    AXNode(
+                        node_id="n4", key="1:n4", pid=1, app_pid=1, parent_id="n0", children=(), depth=1, path=(3,),
+                        role="tab", label="Stopwatch", enabled=True, selected=(selected_tab[0] == "Stopwatch"),
+                        visible=True, frame=(215, 877, 104, 54), element_data_token=b"tab.sw",
+                    ),
+                ),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess.route_memory = RouteMemory(Path(tmp) / "recipes.sqlite3")
+            sess.goal_executor.route_memory = sess.route_memory
+            sess.live_ax.get_fresh_tree = AsyncMock(side_effect=lambda *a, **kw: (_clock_tabs_tree(), None))
+            with patch("kestrel.session.unlocked", new=AsyncMock(return_value=True)):
+                # 1. Already-satisfied goal on Alarms tab
+                res_already = await sess.run(
+                    {
+                        "op": "goal",
+                        "target": {"role": "tab", "exact_label": "Alarms"},
+                        "goal_action": "tap",
+                        "postcondition": {"selected": True},
+                    }
+                )
+                self.assertEqual(res_already["outcome"], "already_satisfied")
+                self.assertFalse(res_already["executed"])
+                self.assertTrue(res_already["verified"])
+
+                # 2. Active tab transition goal to World Clock
+                res_wc = await sess.run(
+                    {
+                        "op": "goal",
+                        "scope": "Clock",
+                        "target": {"role": "tab", "exact_label": "World Clock"},
+                        "goal_action": "tap",
+                        "precondition": {"selected": False},
+                        "postcondition": {"selected": True},
+                    }
+                )
+                self.assertEqual(res_wc["outcome"], "verified")
+                self.assertTrue(res_wc["executed"])
+                self.assertTrue(res_wc["verified"])
+                self.assertEqual(selected_tab[0], "World Clock")
+
+    def test_worker_keeps_live_session_for_in_session_capture_switch_and_status_bar_not_banner(self):
+        # 1. Worker keeps open proc on capture switch instead of killing it first
+        w = Worker()
+        fake_proc = Mock()
+        fake_proc.poll.return_value = None
+        w.proc = fake_proc
+        w.mode = "video"
+        w.close = Mock()
+        w._request = Mock(return_value={"capture": "still", "capture_switched": {"switched": True}, "frame": "f1"})
+        res = w.request({"op": "observe", "capture": "still"})
+        w.close.assert_not_called()
+        self.assertEqual(w.mode, "still")
+        self.assertTrue(res["capture_switched"]["switched"])
+
+        # Fallback: if legacy transport refuses live switch, Worker closes and retries cleanly
+        w2 = Worker()
+        w2.proc = fake_proc
+        w2.mode = "video"
+        w2.close = Mock()
+        w2._request = Mock(
+            side_effect=[
+                {"error": "Close the current capture session before switching modes"},
+                {"capture": "still", "frame": "f2"},
+            ]
+        )
+        res2 = w2.request({"op": "observe", "capture": "still"})
+        w2.close.assert_called_once()
+        self.assertEqual(res2["capture"], "still")
+
+        # 2. Status-bar back breadcrumb + 5G indicator must NOT flag modal_state="banner"
+        status_only_screen = _make_screen(
+            lines=(
+                Line("8:25", (50, 18, 90, 34), 0.99),
+                Line("◀ Dispatch", (10, 36, 95, 52), 0.99),
+                Line("•I 5G 72", (330, 24, 410, 42), 0.99),
+            )
+        )
+        snap = build_snapshot(
+            observation_seq=1, input_generation=0, frame_id="f1", geometry=DEFAULT_GEOMETRY, screen=status_only_screen
+        )
+        self.assertEqual(snap.modal_state, "none")
+
+        # Real notification banner below status_bar_height still triggers banner detection
+        banner_screen = _make_screen(
+            lines=(
+                Line("Messages", (20, 72, 160, 92), 0.99),
+                Line("New message from Alex", (20, 96, 300, 118), 0.99),
+            )
+        )
+        snap_banner = build_snapshot(
+            observation_seq=2, input_generation=0, frame_id="f2", geometry=DEFAULT_GEOMETRY, screen=banner_screen
+        )
+        self.assertEqual(snap_banner.modal_state, "banner")
 
 
 if __name__ == "__main__":

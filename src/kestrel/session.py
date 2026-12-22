@@ -1534,7 +1534,7 @@ class Session:
             ):
                 already = self.verifier.evaluate(typed_expect, self.world, target_control=ctrl)
                 if already.met:
-                    cur_vis = self.world.latest_screen or await asyncio.to_thread(b.video.screen)
+                    cur_vis = self.world.latest_screen if hasattr(self.world.latest_screen, "lines") else await asyncio.to_thread(b.video.screen)
                     data = await self.snapshot(cur_vis, start)
                     data.update(
                         outcome="already_satisfied",
