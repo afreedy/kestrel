@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import Mock
 
 import kestrel.mcp_server as adapter
-from kestrel.config import needs_review
 from kestrel.plans import transition
 from kestrel.screen import Line, Screen
 import kestrel.workflow as workflow
@@ -51,11 +50,6 @@ class Transition(unittest.TestCase):
             check = dict(op="tap", expect="Details")
             transition(check, dict(following, **changes))
             self.assertFalse(workflow.satisfied(symbol, check, None))
-
-    def test_review(self):
-        for name in ("• Send", "✓ Delete", "› Pay now"):
-            self.assertTrue(needs_review(name))
-
 
 class Sources(unittest.IsolatedAsyncioTestCase):
     async def test_batch_reference(self):

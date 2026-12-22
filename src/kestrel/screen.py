@@ -166,6 +166,7 @@ class Screen:
     lines: tuple
     ocr_ms: float = 0
     geometry: ScreenGeometry | None = None
+    ocr_ran: bool = True
 
     def __post_init__(self):
         if self.geometry is None:

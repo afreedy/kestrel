@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 import ctypes
 from io import BytesIO
+import os
 import queue
 import sys
 from threading import Event, Thread
@@ -516,22 +517,27 @@ async def stream_video(
     geometry: ScreenGeometry = DEFAULT_GEOMETRY,
     on_frame=None,
 ):
+    lazy = os.getenv("KESTREL_LAZY_OCR", "1") != "0"
     mirror = Mirror(rsd, geometry=geometry)
-    video = video_type(geometry=geometry, on_frame=on_frame)
+    video = video_type(geometry=geometry, on_frame=on_frame, lazy_ocr=lazy)
     video.mirror = mirror  # recovery counters for result diagnostics
-    reader = Thread(target=video.recognize, daemon=True)
+    reader = None if lazy else Thread(target=video.recognize, daemon=True)
     try:
         async with asyncio.timeout(10):
             await mirror._start_video()
         task = asyncio.create_task(mirror.pump(video))
         try:
-            reader.start()
-            await asyncio.to_thread(video.screen, timeout=6)
+            if reader is not None:
+                reader.start()
+                await asyncio.to_thread(video.screen, timeout=6)
+            else:
+                await asyncio.to_thread(video.latest_frame, timeout=6)
             yield video
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             video.fail(EOFError())
-            await asyncio.to_thread(reader.join, 1)
+            if reader is not None:
+                await asyncio.to_thread(reader.join, 1)
     finally:
         await mirror._stop_video()

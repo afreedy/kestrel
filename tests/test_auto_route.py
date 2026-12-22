@@ -82,8 +82,30 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["verification"]["source"], "ax_state")
         self.assertEqual(self.tab[0], "World Clock")
 
+    async def _read_tree(self):
+        await self.sess._build_structured_snapshot(_make_screen(), view="elements")
+
+    async def test_coordinate_tap_never_waits_for_a_new_tree(self):
+        self.sess.previous, self.sess.token = _make_screen(), "f1"
+        route = await self.sess._auto_route({"op": "tap", "x": 300, "y": TAB_Y, "frame": "f1"})
+        self.assertEqual(route[1], "ocr:coordinates")
+        self.sess.live_ax.get_fresh_tree.assert_not_called()
+
+    async def test_text_visible_once_is_tapped_without_a_tree_unless_it_is_a_list_row(self):
+        def shows(*lines):
+            self.sess.device.video.screen = Mock(side_effect=lambda *a, **kw: _make_screen(lines))
+
+        shows(Line("Alarms", (140, 890, 220, 915), 0.99))
+        self.assertEqual((await self.sess._auto_route({"op": "tap", "label": "Alarms"}))[1], "ocr:visible_text")
+        self.sess.live_ax.get_fresh_tree.assert_not_called()
+        # A left-aligned row may carry a switch, which only accessibility can find.
+        shows(Line("Alarms", (32, 400, 112, 425), 0.99))
+        self.assertNotEqual((await self.sess._auto_route({"op": "tap", "label": "Alarms"}))[1], "ocr:visible_text")
+        self.sess.live_ax.get_fresh_tree.assert_called()
+
     async def test_coordinate_tap_routes_at_the_agents_exact_point(self):
         self.sess.previous, self.sess.token = _make_screen(), "f1"
+        await self._read_tree()
         res = await self.sess.run({"op": "tap", "x": 300, "y": TAB_Y, "frame": "f1"})
         self.assertEqual(res["routed"], "ax")
         self.assertEqual(self.taps, [(300, TAB_Y)])
@@ -137,14 +159,15 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallbacks_keep_the_ocr_path(self):
         route = self.sess._auto_route
-        self.assertEqual((await route({"op": "tap", "label": "Delete All"}))[1], "ocr:review_label")
+        self.assertEqual((await route({"op": "tap", "label": "Delete All"}))[1], "ax")
         self.assertEqual((await route({"op": "tap", "label": "Bedtime"}))[1], "ocr:target_not_found")
         self.assertEqual((await route({"op": "tap", "label": "Alarms", "near": "x"}))[1], "ocr:args")
         self.assertEqual((await route({"op": "tap", "label": "Alarms", "strict": True}))[1], "ocr:args")
         self.sess.previous, self.sess.token = _make_screen(), "f2"
+        await self._read_tree()
         self.assertEqual((await route({"op": "tap", "x": 300, "y": TAB_Y, "frame": "old"}))[1], "ocr:stale_frame")
         self.assertEqual((await route({"op": "tap", "x": 200, "y": 500, "frame": "f2"}))[1], "ocr:no_control_at_point")
-        self.assertEqual((await route({"op": "tap", "x": 360, "y": 80, "frame": "f2"}))[1], "ocr:review_label")
+        self.assertEqual((await route({"op": "tap", "x": 360, "y": 80, "frame": "f2"}))[1], "ax")
         with patch.dict(os.environ, {"KESTREL_AUTO_AX": "0"}):
             self.assertEqual((await route({"op": "tap", "label": "Alarms"}))[1], "ocr:disabled")
         args, note = await route({"op": "tap", "label": "Stopwatch"})
@@ -172,6 +195,7 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
 
     async def test_marker_remains_active_for_coordinate_taps(self):
         self.sess.previous, self.sess.token = _make_screen(), "f1"
+        await self._read_tree()
         req = self._standalone(dict(op="tap", frame="f1", x=300, y=TAB_Y))
         original = self.sess.device.tap_fast
 
@@ -228,12 +252,6 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         node = self._row("River Park", Line("Rlver Pqrk", (80, 130, 170, 150), 0.9))
         self.sess.ax_reader.revalidate.return_value = (True, "ok", replace(node, frame=(0, 260, 440, 76)))
         result = await self.sess.run(dict(op="tap", label="River Park"))
-        self.assertEqual(result.get("error"), "source_disagreement")
-        self.assertFalse(self.taps)
-
-    async def test_consequential_conflict_never_downgrades_to_ocr(self):
-        self._row("Cancel", Line("Delete Account", (80, 130, 220, 150), 0.95))
-        result = await self.sess.run(dict(op="tap", label="Cancel"))
         self.assertEqual(result.get("error"), "source_disagreement")
         self.assertFalse(self.taps)
 

@@ -18,7 +18,8 @@ MAX_MULTILINE_CHARS = 1000
 
 
 def prefer_paste(text):
-    return not (text.isascii() and text.isdigit() and len(text) <= 6)
+    """Only prefer clipboard paste when HID keys cannot type the text (non-ASCII, multiline, >256 chars)."""
+    return not hid_typeable(text)
 
 
 def pasteable(text):

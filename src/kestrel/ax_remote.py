@@ -12,6 +12,7 @@ without installing an iPhone runner or altering Kestrel's HID input owner:
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from dataclasses import dataclass, field
 import time
@@ -28,6 +29,10 @@ from .ax_archive import (
     extract_translation_object,
 )
 from .geometry import ScreenGeometry
+
+# Closing a subscribed connection leaves packets in flight, and the library warns with each
+# whole packet, which carries screen text and whatever was just typed.
+logging.getLogger("pymobiledevice3.dtx").setLevel(logging.ERROR)
 
 REMOTE_AX_SERVICE = "com.apple.accessibility.axAuditDaemon.remoteAXService"
 
@@ -1179,7 +1184,7 @@ class RemoteAXClient:
             await self.close()
             raise RemoteAXError("unsupported", f"Failed to initialize {REMOTE_AX_SERVICE}: {exc}") from exc
 
-    async def close(self) -> None:
+    async def close(self, *, fast: bool = False) -> None:
         await self.stop_subscription()
         dtx, conn = self._dtx, self._conn
         self._dtx = None
@@ -1188,18 +1193,21 @@ class RemoteAXClient:
         if dtx is not None:
             if self._subscribed:
                 try:
-                    await asyncio.wait_for(dtx._ctrl_channel.invoke("clientNeedsAccessibility:", False), 1.5)
+                    await asyncio.wait_for(
+                        dtx._ctrl_channel.invoke("clientNeedsAccessibility:", False),
+                        0.5 if fast else 1.5,
+                    )
                     self.cleanup["subscriptionStop"] = "acknowledged"
                 except Exception:
                     self.cleanup["subscriptionStop"] = "closed-before-ack"
             self._subscribed = False
             try:
-                await asyncio.wait_for(dtx.aclose(), 3.0)
+                await asyncio.wait_for(dtx.aclose(), 0.5 if fast else 3.0)
             except Exception:
                 pass
         if conn is not None:
             try:
-                await asyncio.wait_for(conn.close(), 2.0)
+                await asyncio.wait_for(conn.close(), 0.5 if fast else 2.0)
             except Exception:
                 pass
             self.cleanup["connectionClosed"] = True
@@ -1368,6 +1376,30 @@ class RemoteAXClient:
                 mismatch_reason=reason,
             )
 
+    async def read_element_state(
+        self,
+        node: AXNode,
+        *,
+        timeout: float = 1.5,
+    ) -> AXNode:
+        """Single-RTT attribute refresh for one element (value, label, frame, enabled, etc.)."""
+        if node.translation is None:
+            raise RemoteAXError("missing_translation_token", "AX node has no translation token")
+        async with self._req_lock:
+            attrs = await self.query_attributes(node.translation, STATE_ATTRS, timeout=timeout)
+            return _node_from_axp_attrs(
+                node_id=node.node_id,
+                tok=node.translation,
+                attrs=attrs,
+                parent_id=node.parent_id,
+                children=node.children,
+                depth=node.depth,
+                path=node.path,
+                app_pid=node.app_pid,
+                is_application=node.is_application,
+                attribute_source="revalidated",
+            )
+
     async def revalidate_element(
         self,
         node: AXNode,
@@ -1410,13 +1442,21 @@ class RemoteAXClient:
                 return False, "target_missing_geometry", fresh
             if geometry is not None and not (0 <= pt[0] <= geometry.width and 0 <= pt[1] <= geometry.height):
                 return False, "target_offscreen", fresh
+            # A probe that finds nothing says nothing about the element, whose own
+            # attributes were just re-read. Only a different answer counts against it.
             try:
                 hit_tok = await self.raw_hit_test(pt, timeout=timeout)
-                hit_attrs = await self.query_attributes(hit_tok, STATE_ATTRS, timeout=timeout)
-            except RemoteAXError as exc:
-                return False, f"hit_test_{exc.code}", fresh
+            except RemoteAXError:
+                return True, "ok", fresh
             if hit_tok.pid != node.pid:
                 return False, "target_covered_other_app", fresh
+            # Same exact translation key at the activation point: no 3rd RTT needed.
+            if hit_tok.key == node.translation.key:
+                return True, "ok", fresh
+            try:
+                hit_attrs = await self.query_attributes(hit_tok, STATE_ATTRS, timeout=timeout)
+            except RemoteAXError:
+                return True, "ok", fresh
             expected_tok = fresh.element_data_token or node.element_data_token
             hit_elem_tok = _extract_element_token(hit_attrs.get(ATTR_ELEMENT_TOKEN))
             if expected_tok is not None and hit_elem_tok is not None and hit_elem_tok != expected_tok:
@@ -1503,7 +1543,6 @@ class RemoteAXClient:
         geometry: ScreenGeometry | None = None,
         timeout: float = 5.0,
         wait_additional_s: float = 0.0,
-        retrigger: bool = False,
         include_offscreen: bool = False,
     ) -> AXTreeSnapshot:
         """Candidate C: read the subscribed two-pass dump with strict freshness gating."""
@@ -1515,12 +1554,6 @@ class RemoteAXClient:
             in_gen = self.input_generation
             requested_ns = time.monotonic_ns()
             t0 = time.monotonic()
-
-            if retrigger:
-                await asyncio.wait_for(
-                    self._dtx._ctrl_channel.invoke("clientNeedsAccessibility:", True, expects_reply=False),
-                    min(timeout, 2.0),
-                )
 
             initial_dump: RawDump | None = None
             merged_dump: RawDump | None = None

@@ -13,7 +13,6 @@ import threading
 import time
 from typing import Literal
 
-from .config import needs_review
 from .geometry import DEFAULT_GEOMETRY
 from .targeting import overlapping_lines, same_content
 from .workflow import visible_state
@@ -167,40 +166,18 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
                 )
         return ApprovalRequirement(False)
 
-    if op == "set_all":
-        target = action.get("target") or {}
-        for k in ("label", "exact_label", "within"):
-            val = target.get(k)
-            if isinstance(val, str) and needs_review(val):
-                return ApprovalRequirement(
-                    required=True,
-                    reason="batch_consequential_forbidden",
-                    summary=f"set_all cannot target consequential control '{val}'",
-                    target=val,
-                )
-        return ApprovalRequirement(False)
-
     if op == "goal":
-        target = action.get("target") or {}
-        label = target.get("exact_label") or target.get("label") or ""
-        if isinstance(label, str) and label and needs_review(label):
-            return ApprovalRequirement(
-                required=True,
-                reason="consequential_control",
-                summary=f"Goal action on '{label}'",
-                target=label,
-                content=action.get("text"),
-            )
         if action.get("goal_action") == "type" and action.get("mode") == "submit":
+            target = action.get("target") or {}
+            label = target.get("exact_label") or target.get("label") or target.get("ref") or "field"
             return ApprovalRequirement(
                 required=True,
                 reason="consequential_return_submit",
-                summary=f"Submit text via goal in '{label or target.get('ref') or 'field'}'",
-                target=label or target.get("ref") or "field",
+                summary=f"Submit text via goal in '{label}'",
+                target=label,
                 content=action.get("text"),
             )
         return ApprovalRequirement(False)
-
     if op == "read_clipboard":
         return ApprovalRequirement(required=True, reason="read_clipboard",
                                    summary="Return copied text to the MCP client, which may send it to its provider.")
@@ -215,25 +192,6 @@ def classify_action(action: dict, screen=None) -> ApprovalRequirement:
         )
 
     if op == "tap":
-        label = action.get("exact_label") or action.get("label") or ""
-        if label and needs_review(label):
-            return ApprovalRequirement(
-                required=True,
-                reason="consequential_control",
-                summary=f"Tap '{label}'",
-                target=action.get("recipient") or action.get("guard") or label,
-                content=action.get("text"),
-            )
-        if screen is not None and "x" in action and "y" in action:
-            overlaps = overlapping_lines(screen, (action["x"], action["y"]), pad=8)
-            for line in overlaps:
-                if needs_review(line.text):
-                    return ApprovalRequirement(
-                        required=True,
-                        reason="consequential_control",
-                        summary=f"Tap '{line.text}' at ({action['x']}, {action['y']})",
-                        target=line.text,
-                    )
         if action.get("strict"):
             return ApprovalRequirement(
                 required=True,

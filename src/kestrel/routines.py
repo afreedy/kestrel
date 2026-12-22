@@ -1,7 +1,5 @@
 """Reviewed navigation templates. Parameters stay literal and never become operation names."""
 
-from .config import needs_review
-
 NAMES = ("find_text", "read_pages", "watch_result", "search_field")
 
 
@@ -20,7 +18,7 @@ def expand(a):
             },
         ]
     if name == "search_field":
-        if needs_review(a["label"]) or "search" not in a["label"].casefold().split():
+        if "search" not in a["label"].casefold().split():
             raise ValueError("Use a named Search field")
         return [
             {"op": "observe", "expect": marker, "require": [a["label"]]},

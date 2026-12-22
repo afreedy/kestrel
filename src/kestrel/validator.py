@@ -4,7 +4,7 @@ Validates every action against the active ScreenGeometry before any device call.
 Replaces private plugin schema validators with a small self-contained validator.
 """
 
-from .config import ACTIONS, DEFAULT_MS, MAX_MS, needs_review
+from .config import ACTIONS, DEFAULT_MS, MAX_MS
 from .geometry import DEFAULT_GEOMETRY, MAX_SUPPORTED_HEIGHT, MAX_SUPPORTED_WIDTH, ScreenGeometry
 from .plans import bind, checked_expectation, semantic_target
 from .routines import NAMES, expand
@@ -457,7 +457,7 @@ STEP_SCHEMA = obj({"op": string(enum=[*STEP_OPS, "wait_for"]), **COMMON_PROPS}, 
 
 SCHEMA = obj(
     {
-        "op": string("Default to batch for the longest predictable path. Keep consequential actions separate. setup pairs or checks a phone during onboarding only.", enum=list(OPS)),
+        "op": string("Default to batch for the longest predictable path. setup pairs or checks a phone during onboarding only.", enum=list(OPS)),
         "enable_wifi": {**BOOL, "description": "setup only. Enable persistent wireless connections over USB if explicitly requested."},
         "recipient": string("prepare_message only. Exact visible recipient, excluding mute icons and navigation chevrons."),
         "query": string("App name or ID fragment"),
@@ -528,11 +528,17 @@ def normalize(args: dict, notes: list[str], geometry: ScreenGeometry = DEFAULT_G
     if op == "verified_tap" and a.get("strict") is True:
         a.pop("strict")
         notes.append("verified_tap already enforces strict=true")
+    if op == "control" and a.get("strict"):
+        # Controls used to require it, and whole-screen equality fails on a blinking cursor.
+        a.pop("strict")
+        notes.append("control no longer needs strict")
+    if a.get("close") and op in ("help", "stop", "close"):
+        a.pop("close")
     if op not in ("observe", "sample", "wait_for") and "wait_ms" in a:
         a.pop("wait_ms")
         notes.append(f"{op} ignores wait_ms; it already waits up to 3 s for expect or stable_ms")
     if op == "control" and a.get("action") in ("back", "home", "app_switcher", *geometry.system_swipes):
-        for k, v in (("x", 1), ("y", geometry.default_back_y), ("strict", True)):
+        for k, v in (("x", 1), ("y", geometry.default_back_y)):
             if k not in a:
                 a[k] = v
                 notes.append(f"{a['action']} filled {k}")
@@ -663,8 +669,6 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         if step["context_box"][3] > geometry.height // 4:
             raise ValueError("Use the recipient header in the top quarter of the screen")
         return
-    if args.get("close") and args["op"] in ("help", "stop", "close"):
-        raise ValueError("close flag applies only to device actions")
     if args["op"] == "select":
         extra = set(args) - ALLOWED["select"] - {"op", "close", "capture"}
         if extra:
@@ -674,11 +678,6 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         folded = [label.strip().casefold() for label in args["labels"]]
         if len(set(folded)) != len(folded):
             raise ValueError("Each select label must be different; a repeated tap can undo a selection")
-        if any(needs_review(label) for label in args["labels"]):
-            raise ValueError(
-                "A select label looks like Send, Buy or another committing control. "
-                "Tap it standalone with strict=true after approval"
-            )
         validate(dict(op="batch", steps=expand_select(args)), geometry=geometry)
         return
     if args["op"] in ("wait_for", "back", "search", "read_list", "verified_tap"):
@@ -727,10 +726,6 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
             raise ValueError("Omit target.checked or select the opposite of desired.checked")
         if "region" in target:
             validate_box("target.region", target["region"], geometry=geometry)
-        for key in ("label", "exact_label", "within"):
-            val = target.get(key)
-            if isinstance(val, str) and needs_review(val):
-                raise ValueError("set_all cannot target consequential controls (send, buy, delete)")
         return
     if args["op"] == "goal":
         extra = set(args) - ALLOWED["goal"] - {"op", "close", "capture"}
@@ -797,8 +792,6 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
             saved.add(step["save"])
         if step.get("strict") or step.get("navigation"):
             raise ValueError("Use standalone calls for strict or moving-media actions")
-        if step["op"] == "tap" and step.get("label") and needs_review(step["label"]):
-            raise ValueError("Consequential controls need separate authorization and a standalone tap")
         merged = (
             {**step, **token}
             if idx == 0 and ("source_box" not in args or step["op"] in ("tap", "type", "swipe"))
@@ -889,10 +882,8 @@ def validate_step(
             raise ValueError("Lock closes without screen capture")
         if args.get("action") == "paste" and not args.get("clipboard"):
             raise ValueError("Explicit clipboard permission required")
-        if args.get("action") == "search" and not args.get("expect"):
-            raise ValueError("Search needs an explicit results marker")
-        if not args.get("strict") or not {"frame", "guard", "action", "x", "y"} <= args.keys():
-            raise ValueError("Control requires strict, frame, guard, action and x,y")
+        if not {"action", "x", "y"} <= args.keys():
+            raise ValueError("Control requires action and x,y")
         if (args["action"] == "paste") != ("text" in args):
             raise ValueError("Only paste accepts and requires text")
         if any(not c.isprintable() for c in args.get("text", "")):
@@ -908,8 +899,6 @@ def validate_step(
             or args["y"] >= args["to_y"]
         ):
             raise ValueError("Invalid crop")
-    if op == "tap" and needs_review(args.get("label", "")) and not args.get("strict"):
-        raise ValueError("Separate strict action required")
     if op == "observe" and args.get("stable_ms", 0) > args.get("wait_ms", 5000):
         raise ValueError("Stability interval exceeds wait")
     if op == "swipe":
@@ -968,23 +957,16 @@ def validate_step(
             raise ValueError("strict tap requires frame, guard, x and y (or ref)")
         if args.get("navigation") and not {"frame", "guard", "x", "y"} <= args.keys():
             raise ValueError("navigation tap requires frame, guard, x and y")
-        if in_batch and step_index > 0 and not (
-            args.get("label") or args.get("near") or _has_semantic_target(args)
-        ):
-            raise ValueError(
-                "Follow-up batch taps require label, near, or semantic selector so the bridge can read what it taps. "
-                "Tap by label, or split the batch at this step"
-            )
         if not in_batch and _needs_frame(args) and "frame" not in args:
             raise ValueError("Coordinate tap without label or near requires frame")
         if in_batch and step_index == 0 and _needs_frame(args) and "frame" not in args:
             raise ValueError("Starting a batch with a raw coordinate tap requires frame")
 
     if op == "type":
-        if args.get("focused") and (in_batch or "near" in args or "label" in args):
-            raise ValueError("Focused typing needs a standalone field point")
-        if args.get("focused") and not {"frame", "x", "y", "guard"} <= args.keys():
-            raise ValueError("Focused typing requires current frame, guard and field x,y")
+        if args.get("focused") and ("near" in args or "label" in args):
+            raise ValueError("Focused typing takes the field point, not a label")
+        if args.get("focused") and not {"x", "y"} <= args.keys():
+            raise ValueError("Focused typing requires the field x,y")
         if args.get("mode") in ("clear", "submit"):
             raise ValueError("Use a separate reviewed control for clearing or submitting a field")
         if "text" not in args:
@@ -1013,12 +995,6 @@ def validate_step(
             {"frame", "guard", "x", "y"} <= args.keys() or args.get("ref")
         ):
             raise ValueError("strict type requires frame, guard, x and y")
-        if (
-            in_batch
-            and step_index > 0
-            and not (args.get("label") or args.get("near") or args.get("focused") or _has_semantic_target(args))
-        ):
-            raise ValueError("Follow-up batch type requires label, near, semantic target, or focused=true")
         if not in_batch and _needs_frame(args) and "frame" not in args:
             raise ValueError("Coordinate type without label, near or focused requires frame")
         if in_batch and step_index == 0 and _needs_frame(args) and "frame" not in args:

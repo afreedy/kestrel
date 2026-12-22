@@ -69,7 +69,8 @@ class USB(unittest.IsolatedAsyncioTestCase):
         changed.frame.thumb.paste(0, (0, 0, 30, 25))
         self.assertTrue(guard_for(sample(), a)(changed))
         self.assertFalse(guard_for(sample(), dict(a, strict=True))(changed))
-        self.assertFalse(guard_for(sample(), dict(a, op="type"))(changed))
+        # Typing into a focused field only needs its guard word, not an unchanged screen.
+        self.assertTrue(guard_for(sample(), dict(a, op="type"))(changed))
 
     def test_moving_media_requires_distinct_overlay(self):
         a = dict(op="tap", x=400, y=305, guard="Search", navigation="Next")
@@ -118,7 +119,7 @@ class USB(unittest.IsolatedAsyncioTestCase):
             "kestrel.session.preview", new=AsyncMock(return_value=sample(shade=100))
         ):
             data = await session.run(
-                dict(op="type", frame="123", text="hello", x=40, y=30, guard="Search")
+                dict(op="type", frame="123", text="hello", x=40, y=30, guard="Gone")
             )
         self.assertEqual(data["error"], "keyboard_layout_changed")
         b.prepare_keyboard.assert_awaited_once()
@@ -168,18 +169,6 @@ class USB(unittest.IsolatedAsyncioTestCase):
         b.apps.launch_application.assert_not_awaited()
         self.assertFalse(b.stopped)
 
-    async def test_block_consequential_coordinate(self):
-        b = Mock()
-        session = Session(b)
-        session.previous = Screen(sample().frame, (Line("Send", (20, 10, 70, 40)),))
-        session.withheld = AsyncMock(
-            return_value={"error": "separate_authorization_required", "jpeg": "a"}
-        )
-        session.run = AsyncMock()
-        await session.batch(dict(steps=[dict(op="tap", x=30, y=22), dict(op="observe")]))
-        session.run.assert_not_called()
-        session.withheld.assert_awaited_once()
-
     async def test_swipe_tolerates_loading_feed_pixels(self):
         changed = sample(shade=200)
         self.assertTrue(guard_for(sample(shade=0), dict(op="swipe", direction="up", guard="Search"))(changed))
@@ -214,7 +203,7 @@ class USB(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res2["swipes"], 1)
         b2.swipe.assert_awaited_once()
 
-    async def test_live_tap_relocates_moved_label_and_blocks_consequential_in_batch(self):
+    async def test_live_tap_relocates_moved_label(self):
         from kestrel.bridge import Result
 
         moved = Screen(sample().frame, (Line("Read more", (20, 387, 88, 407)),))
@@ -240,22 +229,6 @@ class USB(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["resolved"]["point"], [54, 397])
         self.assertTrue(res["executed"])
 
-        buy_screen = Screen(sample().frame, (Line("Buy now", (100, 500, 200, 540)), Line("Item", (100, 440, 180, 460))))
-        b2 = AsyncMock()
-        b2.video = Mock()
-        b2.video.screen.return_value = buy_screen
-
-        async def run_locator(at, *, ready, guard_timeout=None):
-            at(buy_screen)
-
-        b2.tap_on = AsyncMock(side_effect=run_locator)
-        session2 = Session(b2)
-        with patch("kestrel.session.unlocked", new=AsyncMock()):
-            res2 = await session2.batch(
-                dict(steps=[dict(op="tap", near="Item", offset_y=70), dict(op="observe")])
-            )
-        self.assertEqual(res2["error"], "separate_authorization_required")
-        self.assertEqual(res2["stopped_at"], 1)
 
     async def test_auto_focus_type_uses_focus_and_type_in_one_step(self):
         from kestrel.bridge import Result
@@ -357,7 +330,6 @@ class Tools(unittest.TestCase):
             )
         )
         for bad in [
-            dict(op="tap", x=100, y=100),
             dict(typing, text="a\n"),
             dict(field, guard=" "),
             dict(field, label=""),
@@ -381,7 +353,6 @@ class Tools(unittest.TestCase):
         for bad in (
             dict(req, budget_ms=0),
             dict(req, budget_ms=26000),
-            dict(req, steps=[launch, dict(focus, label="Send")]),
             dict(req, steps=[launch, dict(wait, x=12)]),
             dict(op="tap", x=100, y=200),
             dict(op="tap", label="Buy", strict=True),

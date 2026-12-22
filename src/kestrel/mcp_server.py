@@ -216,7 +216,8 @@ class MCPServer:
             value = step["text"]
             # HID keys cover one line of US ASCII. Line breaks and other characters need paste.
             needs_paste = not value.isascii() or "\n" in value
-            if step.get("clipboard") is False or not prefer_paste(value):
+            wants_paste = step.get("clipboard") is True or prefer_paste(value)
+            if step.get("clipboard") is False or not wants_paste:
                 if needs_paste:
                     return "clipboard_permission_required"
                 step.pop("clipboard", None)
@@ -444,11 +445,9 @@ class MCPServer:
         if data.get("error"):
             if data.get("recoverable") and data.get("executed") is False:
                 data["recovery"] = {
-                    "content_changed": "Inspect the new screen. For a complete visible field, use verify_field before a separately authorized strict tap.",
+                    "content_changed": "Inspect the new screen. For a complete visible field, use verify_field, then tap.",
                     "context_unverified": "Inspect detail.observed_header. Check the recipient and bounds. "
                                           "Never substitute a status or guess a name.",
-                    "message_verification_required": "Possible Send control. Use prepare_message with the exact recipient "
-                                                     "and full intended draft. Inspect the result before verified_tap.",
                     "field_unverified": "Check the entire visible field and its bounds. Never substitute a fragment.",
                     "no_unique_exact_fallback": "Choose a unique exact label or narrow the region.",
                     "target_not_found": "No line matched the label. detail.closest lists near spellings on this frame.",
@@ -610,7 +609,7 @@ class MCPServer:
             self.worker.shutdown()
 
 
-def main(*, approvals="mac") -> None:
+def main(*, approvals="none") -> None:
     worker = Worker()
     worker.enable_spare()
     confirm = confirm_on_mac

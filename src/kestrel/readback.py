@@ -31,11 +31,27 @@ def complete(lines, text):
     )
 
 
+_IOS_PUNCT_TABLE = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u00a0": " ",
+})
+
+
+def normalize_ios_punctuation(text: str) -> str:
+    """Fold iOS Smart Punctuation quotes and non-breaking spaces without touching letters or digits."""
+    return text.translate(_IOS_PUNCT_TABLE)
+
+
 def same_value(seen, text):
+    seen_norm = normalize_ios_punctuation(seen)
+    text_norm = normalize_ios_punctuation(text)
     # Chinese OCR drops or adds spaces between characters; only CJK gets this leeway.
-    if CJK.search(text):
-        return re.sub(r"\s+", "", seen) == re.sub(r"\s+", "", text)
-    return seen == text
+    if CJK.search(text_norm):
+        return re.sub(r"\s+", "", seen_norm) == re.sub(r"\s+", "", text_norm)
+    return seen_norm == text_norm
 
 
 SEARCH_GLYPH = re.compile(r"^(?:[^\w\s]{1,2}|[QqL]-?)\s+")
@@ -80,7 +96,9 @@ def field_matches(s, a, point):
             group = rows[i:j]
             if nearest in group and complete(group, text):
                 hits.append(group)
-    if not hits and search_field(a) and abs(nearest.center[1] - y) <= 16:
+    # Focused typing names no field, so only forgive the magnifier that OCR reads as Q.
+    magnifier = not a.get("label") and nearest.text.startswith("Q ")
+    if not hits and (search_field(a) or magnifier) and abs(nearest.center[1] - y) <= 16:
         return glyph_value(nearest, text)
     return len(hits) == 1 and not any(l.text == text and l not in hits[0] for l in rows)
 
@@ -167,51 +185,18 @@ def header_anchor(screen, a):
 
 
 def stable_header(previous, current, a):
-    """Only scope approval to a named, visually stable conversation header."""
+    """The named conversation header reads the same, in the same place, on both frames."""
     box = a.get("context_box")
     if not box or not previous or not current:
         return False
     geom = resolve_geometry(current)
     if box[3] > geom.height // 4 or previous.image.size != current.image.size:
         return False
-    for screen in (previous, current):
-        line = header_anchor(screen, a)
-        if not line or line.confidence is None or line.confidence < 0.7:
-            return False
-        if line.center[1] < geom.status_bar_height:
-            return False
-    # Include the entire header even if the supplied box covers just a subtitle.
-    region = (0, geom.status_bar_height, geom.width, max(box[3], geom.height // 7))
-    old, new = (s.image.crop(region).convert("RGB") for s in (previous, current))
-    diff = ImageChops.difference(old, new)
-    return all(sum(channel.histogram()[48:]) <= 8 for channel in diff.split())
-
-
-def composer_send(screen, point):
-    """Recognize a trailing Send label or contrasting icon beside a visible draft."""
-    x, y = map(round, point)
-    geom = resolve_geometry(screen)
-    if x < geom.width - 80 or y < geom.height * 0.5:
+    anchors = [header_anchor(screen, a) for screen in (previous, current)]
+    if any(not l or l.confidence is None or l.confidence < 0.7 or l.center[1] < geom.status_bar_height
+           for l in anchors):
         return False
-    rows = [line for line in screen.lines if abs(line.center[1] - y) <= 20]
-    if not any(line.box[2] <= x - 12 and line.text.strip() for line in rows):
-        return False
-    if any(line.text.strip().casefold() == "send" and line.box[0] - 8 <= x <= line.box[2] + 8
-           for line in rows):
-        return True
-    if not geom.contains_point(x, y, margin=16) or screen.frame is None:
-        return False
-    # The icon sits on a solid button. Sample both sides outside the arrow.
-    patch = screen.image.crop((x - 16, y - 26, x + 16, y + 26)).convert("RGB")
-    left, right = (patch.getpixel((i, 26)) for i in (1, 30))
-    if any(abs(a - b) > 40 for a, b in zip(left, right)):
-        return False
-    for row in (1, 50):
-        outside = patch.getpixel((16, row))
-        if max(abs(a - b) for a, b in zip(left, outside)) < 48:
-            return False
-    low, high = patch.crop((6, 18, 26, 34)).convert("L").getextrema()
-    return high - low >= 80
+    return all(abs(u - v) <= 3 for u, v in zip(anchors[0].center, anchors[1].center))
 
 
 def protected_target(previous, current, a):
@@ -222,12 +207,10 @@ def protected_target(previous, current, a):
     box = a["field_box"]
     if previous is None or overlaps(button, box) or not geom.contains_point(x, y, margin=16):
         return Miss("invalid_control_region")
-    if header_scope(previous, a) and not stable_header(previous, current, a):
-        return Miss("context_unverified")
     anchors = []
     fields = []
     for s in previous, current:
-        if visible_state(s):
+        if "authentication" in visible_state(s):
             return Miss("handoff_required")
         anchor = header_anchor(s, a)
         if (
@@ -256,6 +239,189 @@ def protected_target(previous, current, a):
     if any(sum(channel.histogram()[31:]) > old.width * old.height * 0.04 for channel in diff.split()):
         return Miss("control_changed")
     return Match((x, y), button, "scoped_point")
+
+
+_AX_EDITABLE_ROLES = frozenset({"text_field", "text_area", "search_field", "secure_text_field"})
+
+
+def _ax_box_near(ctrl_box, field_box, pad=10.0):
+    expanded = (field_box[0] - pad, field_box[1] - pad, field_box[2] + pad, field_box[3] + pad)
+    return overlaps(ctrl_box, expanded)
+
+
+def ax_field_control(snapshot, field_box, *, geometry=None):
+    """Find the best visible AX editable/value control overlapping `field_box`."""
+    if snapshot is None:
+        return None
+    geom = geometry or snapshot.geometry
+    screen_area = max(1.0, float(geom.width * geom.height))
+    candidates = []
+    for ctrl in snapshot.controls:
+        if ctrl.source not in ("ax", "fused") or ctrl.role == "application":
+            continue
+        if ctrl.visible is False or ctrl.visible_bounds is None:
+            continue
+        box = ctrl.visible_bounds
+        if not _ax_box_near(box, field_box):
+            continue
+        area = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
+        if area > screen_area * 0.6:
+            continue
+        is_edit = ctrl.role in _AX_EDITABLE_ROLES
+        if not is_edit and ctrl.value is None:
+            continue
+        cx, cy = ctrl.center or ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+        fcx = (field_box[0] + field_box[2]) / 2.0
+        fcy = (field_box[1] + field_box[3]) / 2.0
+        dist = abs(cx - fcx) + abs(cy - fcy)
+        candidates.append((0 if is_edit else 1, 0 if ctrl.value is not None else 1, dist, ctrl))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3]
+
+
+def ax_header_anchor(snapshot, a, *, geometry=None):
+    """Find a unique visible AX control matching `a['guard']` inside `context_box`."""
+    if snapshot is None:
+        return None
+    geom = geometry or snapshot.geometry
+    region = a.get("context_box", geom.full_region)
+    name = (a.get("guard") or "").strip()
+    if not name:
+        return None
+    is_header = bool(a.get("context_box") and a["context_box"][3] <= geom.height // 4)
+    hits = []
+    for ctrl in snapshot.controls:
+        if ctrl.source not in ("ax", "fused") or ctrl.role == "application":
+            continue
+        if ctrl.visible is False or ctrl.visible_bounds is None or not ctrl.label:
+            continue
+        cx, cy = ctrl.center or ((ctrl.visible_bounds[0] + ctrl.visible_bounds[2]) / 2.0,
+                                 (ctrl.visible_bounds[1] + ctrl.visible_bounds[3]) / 2.0)
+        if not (region[0] <= cx < region[2] and region[1] <= cy < region[3]):
+            continue
+        if is_header and cy < geom.status_bar_height:
+            continue
+        if _ax_header_matches_name(ctrl.label, name, is_header=is_header):
+            hits.append(ctrl)
+    if len(hits) == 1:
+        return hits[0]
+    # A header button and its child static text can share the same bounds and title.
+    if len(hits) > 1:
+        first_box = hits[0].visible_bounds
+        if all(
+            h.visible_bounds is not None and overlaps(h.visible_bounds, first_box)
+            for h in hits[1:]
+        ):
+            return hits[0]
+    return None
+
+
+def _ax_header_matches_name(label: str | None, guard: str, *, is_header: bool) -> bool:
+    if not label or not guard:
+        return False
+    raw = label.strip()
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    candidates = {raw, first_line}
+    if "," in first_line:
+        candidates.add(first_line.split(",", 1)[0].strip())
+    if is_header:
+        for cand in list(candidates):
+            for suffix in (" x", " *", " ›", " >"):
+                if cand.endswith(suffix):
+                    candidates.add(cand[:-len(suffix)].strip())
+    return any(same_value(cand, guard) for cand in candidates)
+
+
+def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None, fresh_header=None):
+    """Verify a reviewed send target from the AX field and header text (no OCR required).
+
+    Returns Match((x, y), button, "scoped_point_ax") on verified AX match.
+    Returns Miss("ax_unavailable") when AX lacks field or header evidence so caller may fall back to OCR.
+    Returns hard Miss reasons (field_unverified, handoff_required, control_changed, etc.) when AX or
+    pixels prove a real mismatch or unsafe state.
+    """
+    from .keyboard_hid import sensitive_field
+
+    geom = resolve_geometry(current)
+    x, y = a["x"], a["y"]
+    button = (x - 16, y - 16, x + 16, y + 16)
+    box = a["field_box"]
+    if previous is None or overlaps(button, box) or not geom.contains_point(x, y, margin=16):
+        return Miss("invalid_control_region")
+    if snapshot is None:
+        return Miss("ax_unavailable")
+    if "authentication_prompt" in snapshot.interruptions:
+        return Miss("handoff_required")
+    for s in (previous, current):
+        if getattr(s, "ocr_ran", True) and "authentication" in visible_state(s):
+            return Miss("handoff_required")
+
+    anchor = ax_header_anchor(snapshot, a, geometry=geom)
+    is_header = header_scope(previous, a)
+    if anchor is not None:
+        if overlaps(anchor.visible_bounds, box) or overlaps(anchor.visible_bounds, button):
+            return Miss("context_unverified")
+        # The tree may be seconds old. A live read of the header says who the chat is now.
+        if (fresh_header is not None and fresh_header.label
+                and not _ax_header_matches_name(fresh_header.label, a["guard"].strip(), is_header=is_header)):
+            return Miss("context_unverified")
+    else:
+        # Allow OCR header anchor only if OCR already ran on both frames; otherwise signal fallback.
+        if getattr(previous, "ocr_ran", True) and getattr(current, "ocr_ran", True):
+            ocr_a0 = header_anchor(previous, a)
+            ocr_a1 = header_anchor(current, a)
+            if (
+                not ocr_a0 or not ocr_a1
+                or ocr_a0.confidence is None or ocr_a0.confidence < 0.7
+                or ocr_a1.confidence is None or ocr_a1.confidence < 0.7
+                or overlaps(ocr_a0.box, box) or overlaps(ocr_a0.box, button)
+                or overlaps(ocr_a1.box, box) or overlaps(ocr_a1.box, button)
+                or any(abs(u - v) > 3 for u, v in zip(ocr_a0.center, ocr_a1.center))
+            ):
+                return Miss("ax_unavailable")
+        else:
+            return Miss("ax_unavailable")
+
+    ctrl = ax_field_control(snapshot, box, geometry=geom)
+    if ctrl is None:
+        return Miss("ax_unavailable")
+    if ctrl.secure or ctrl.redacted or sensitive_field(ctrl.label):
+        return Miss("handoff_required")
+    if fresh_field is not None:
+        if fresh_field.secure or fresh_field.visible is False or fresh_field.enabled is False:
+            return Miss("handoff_required" if fresh_field.secure else "field_unverified")
+        val = fresh_field.value
+    else:
+        val = None if ctrl.value_matches_placeholder else ctrl.value
+    if val is None:
+        return Miss("ax_unavailable")
+    if not same_value(val, a["text"]):
+        return Miss("field_unverified")
+
+    # Reject if another distinct editable control overlapping field_box disagrees.
+    for other in snapshot.controls:
+        if (
+            other is not ctrl
+            and other.source in ("ax", "fused")
+            and other.role in _AX_EDITABLE_ROLES
+            and other.visible is not False
+            and other.visible_bounds is not None
+            and _ax_box_near(other.visible_bounds, box)
+        ):
+            if other.secure or other.redacted:
+                return Miss("handoff_required")
+            if other.value and not other.value_matches_placeholder and not same_value(other.value, a["text"]):
+                return Miss("field_unverified")
+
+    old, new = (s.image.crop(button).convert("RGB") for s in (previous, current))
+    if max(ImageStat.Stat(new).stddev) < 10:
+        return Miss("control_indistinct")
+    diff = ImageChops.difference(old, new)
+    if any(sum(channel.histogram()[31:]) > old.width * old.height * 0.04 for channel in diff.split()):
+        return Miss("control_changed")
+    return Match((x, y), button, "scoped_point_ax")
 
 
 def multiline_lines(before, after, text):
@@ -311,11 +477,12 @@ def typed_value(before, after, a, point):
     local = _anchor_shift(before, after, point)
     if local and max(map(abs, local)) > 48:
         shift = _layout_shift(before, after)
-        if not shift or any(abs(i - j) > 8 for i, j in zip(local, shift)):
-            return False
-        point = tuple(i + j for i, j in zip(point, local))
-        if field_matches(before, a, point):
-            return False
+        # A consistent shift means the field moved with the layout. Otherwise the content
+        # around it was replaced (search results, a feed) and the field is where it was.
+        if shift and all(abs(i - j) <= 8 for i, j in zip(local, shift)):
+            point = tuple(i + j for i, j in zip(point, local))
+            if field_matches(before, a, point):
+                return False
     return field_matches(after, a, point)
 
 

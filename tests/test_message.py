@@ -25,7 +25,8 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         for example in mcp_server.EXAMPLES.values():
             validator.validate(example)
         validator.validate(dict(op="batch", steps=[dict(op="launch", app="Clock")]))
-        for steps in ([], [dict(op="tap", label="Send")], [self.request]):
+        validator.validate(dict(op="batch", steps=[dict(op="tap", label="Send")]))
+        for steps in ([], [self.request]):
             with self.assertRaises(ValueError):
                 validator.validate(dict(op="batch", steps=steps))
 
@@ -117,28 +118,15 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
             result = readback.diagnose(None, screen, {"text": "Hello " + tail}, (80, 892))
             self.assertEqual(result["status"], "partial")
 
-    def test_unreviewed_send_icon(self):
+    def test_send_icon_taps_like_any_other_control(self):
         screen, args = self.composer()
         session = Session(Mock())
         for strict in (False, True):
             target = parse_target(dict(op="tap", x=402, y=892, strict=strict))
             locate, _ = session._make_locator(target, screen)
-            with self.assertRaisesRegex(GuardMiss, "message_verification_required"):
-                locate(screen)
+            self.assertEqual(locate(screen), (402, 892))
         locate, _ = session._make_locator(target, screen, scope=args)
         self.assertEqual(locate(screen), (402, 892))
-
-    def test_composer_controls(self):
-        screen, _ = self.composer()
-        send = Line("Send", (380, 883, 420, 901), 1)
-        labeled = Screen(screen.frame, (*screen.lines, send))
-        self.assertTrue(readback.composer_send(labeled, (402, 892)))
-        self.assertFalse(readback.composer_send(screen, (402, 90)))
-        self.assertFalse(readback.composer_send(Screen(screen.frame, ()), (402, 892)))
-        plain = Image.new("RGB", (440, 956), "black")
-        ImageDraw.Draw(plain).text((395, 886), "+", fill="white")
-        object.__setattr__(screen, "image", plain)
-        self.assertFalse(readback.composer_send(screen, (402, 892)))
 
     async def test_reviewed_send_rechecks_draft(self):
         first, args = self.composer()

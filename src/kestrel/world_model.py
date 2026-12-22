@@ -121,6 +121,7 @@ class VisualState:
     input_generation: int
     capture_mode: Literal["video", "still"] = "video"
     motion_p90: int = 0
+    top_banner_p90: int = 0
     stable: bool = True
     stable_since_ns: int = 0
     overlay_detected: bool = False
@@ -144,6 +145,7 @@ class VisualState:
             "age_ms": self.age_ms(now_ns),
             "input_generation": self.input_generation,
             "motion_p90": self.motion_p90,
+            "top_banner_p90": self.top_banner_p90,
             "stable": self.stable,
             "stable_for_ms": self.stable_for_ms(now_ns),
             "overlay_detected": self.overlay_detected,
@@ -209,6 +211,8 @@ class WorldModel:
         self._latest_ax: AXTreeSnapshot | None = None
         self._latest_screen: Any | None = None
         self._previous_thumb: Any | None = None
+        self._ax_baseline_thumb: Any | None = None
+        self._ax_baseline_gen: int = -1
         self._visual_state: VisualState | None = None
         self._observations: dict[PerceptionSource, SourceObservation] = {}
         self._health: dict[PerceptionSource, SourceHealth] = {
@@ -322,12 +326,23 @@ class WorldModel:
             observed_at_ns=now_ns,
             mode=mode or ax_tree.mode,
         )
+        if self._previous_thumb is not None:
+            self._ax_baseline_thumb = self._previous_thumb
+            self._ax_baseline_gen = self.input_generation
         self.version += 1
         snap = None
         if rebuild_snapshot:
             seq = observation_seq if observation_seq is not None else self._next_seq()
-            # Only fuse with a full OCR Screen (never a raw PixelFrame without .lines)
-            screen_for_fusion = self._latest_screen if hasattr(self._latest_screen, "lines") else None
+            # Only fuse with a full OCR Screen (never a raw PixelFrame or un-OCRed Screen)
+            screen_for_fusion = (
+                self._latest_screen
+                if (
+                    self._latest_screen is not None
+                    and hasattr(self._latest_screen, "lines")
+                    and getattr(self._latest_screen, "ocr_ran", True)
+                )
+                else None
+            )
             snap = build_snapshot(
                 observation_seq=seq,
                 input_generation=self.input_generation,
@@ -359,7 +374,11 @@ class WorldModel:
 
         # Motion measurement ignores status bar clock by default.
         motion_p90 = 0
+        top_banner_p90 = 0
+        frame_obj = getattr(screen, "frame", None)
         thumb = getattr(screen, "thumb", None)
+        if thumb is None and frame_obj is not None:
+            thumb = getattr(frame_obj, "thumb", None)
         if thumb is not None and self._previous_thumb is not None:
             y0 = self.geometry.status_bar_height + 4
             motion_p90 = region_p90_diff(
@@ -368,11 +387,24 @@ class WorldModel:
                 [(0, y0, self.geometry.width, self.geometry.height)],
                 geometry=self.geometry,
             )
+            banner_bottom = min(self.geometry.height, max(y0 + 80, 170))
+            top_banner_p90 = region_p90_diff(
+                self._previous_thumb,
+                thumb,
+                [(0, y0, self.geometry.width, banner_bottom)],
+                geometry=self.geometry,
+            )
         if thumb is not None:
             self._previous_thumb = thumb
 
         has_lines = bool(getattr(screen, "lines", None))
-        did_ocr = has_lines if ocr_ran is None else bool(ocr_ran)
+        screen_ocr_ran = getattr(screen, "ocr_ran", None)
+        if ocr_ran is not None:
+            did_ocr = bool(ocr_ran)
+        elif screen_ocr_ran is not None:
+            did_ocr = bool(screen_ocr_ran)
+        else:
+            did_ocr = has_lines
         interruptions = _extract_screen_interruptions(screen) if did_ocr else ()
         overlay_detected = bool(interruptions)
         stable = motion_p90 <= 4
@@ -389,6 +421,7 @@ class WorldModel:
             input_generation=self.input_generation,
             capture_mode=capture_mode,
             motion_p90=motion_p90,
+            top_banner_p90=top_banner_p90,
             stable=stable,
             stable_since_ns=stable_since,
             overlay_detected=overlay_detected,
@@ -501,12 +534,50 @@ class WorldModel:
                 observed_at_ns=ax_ns,
                 mode=ax_tree.mode,
             )
+            if self._previous_thumb is not None:
+                self._ax_baseline_thumb = self._previous_thumb
+                self._ax_baseline_gen = self.input_generation
         self._previous_snapshot = self._latest_snapshot
         self._latest_snapshot = snapshot
         self._snapshot_seq = max(self._snapshot_seq, snapshot.observation_seq)
         self.version += 1
         self._notify_waiters()
         return snapshot
+
+    def needs_lazy_ocr(
+        self,
+        target_control: ControlNode | None = None,
+        *,
+        banner_threshold: int = 24,
+        target_threshold: int = 24,
+    ) -> str | None:
+        """Decide whether lazy Vision OCR is needed (missing/sparse AX or unexpected pixel change)."""
+        vis = self._visual_state
+        if vis is not None and vis.ocr_ran:
+            return None
+        ax_obs = self._observations.get("ax")
+        if ax_obs is None or ax_obs.coverage in ("none", "partial"):
+            return "ax_missing" if ax_obs is None or ax_obs.coverage == "none" else "ax_sparse"
+        if vis is not None and vis.input_generation == self.input_generation:
+            if vis.top_banner_p90 >= banner_threshold:
+                return "unexpected_banner_pixels"
+            if (
+                target_control is not None
+                and target_control.visible_bounds is not None
+                and self._ax_baseline_thumb is not None
+                and self._ax_baseline_gen == self.input_generation
+                and self._previous_thumb is not None
+                and self._previous_thumb is not self._ax_baseline_thumb
+            ):
+                delta = region_p90_diff(
+                    self._ax_baseline_thumb,
+                    self._previous_thumb,
+                    [target_control.visible_bounds],
+                    geometry=self.geometry,
+                )
+                if delta >= target_threshold:
+                    return "target_pixels_changed"
+        return None
 
     def _next_seq(self) -> int:
         self._snapshot_seq += 1

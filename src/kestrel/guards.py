@@ -14,7 +14,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .config import needs_review
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
 from .keyboard_hid import sensitive_field
 from .snapshot import ControlNode, ScreenSnapshot
@@ -162,7 +161,6 @@ class PreconditionGuard:
         precondition: TypedCondition | dict[str, Any] | None = None,
         postcondition: TypedCondition | dict[str, Any] | None = None,
         registry=None,
-        allow_consequential: bool = False,
         require_fresh_generation: bool = True,
         max_ax_age_ms: float = 2500.0,
         max_visual_age_ms: float = 2500.0,
@@ -227,30 +225,9 @@ class PreconditionGuard:
         if ctrl.visible is False or ctrl.visible_bounds is None:
             return GuardDecision(status="withheld", reason="target_hidden", control=ctrl, point=point)
 
-        # 4. Secure field & consequential boundary check (both AX label and overlapping OCR)
+        # 4. Secure field check
         if op == "type" and (ctrl.secure or sensitive_field(ctrl.label)):
             return GuardDecision(status="withheld", reason="handoff_required", control=ctrl, point=point)
-
-        if not allow_consequential:
-            if ctrl.label and needs_review(ctrl.label):
-                return GuardDecision(
-                    status="withheld",
-                    reason="consequential_control_blocked",
-                    control=ctrl,
-                    point=point,
-                    details={"label": ctrl.label},
-                )
-            screen = world.latest_screen
-            if screen is not None and hasattr(screen, "lines") and point is not None:
-                for line in overlapping_lines(screen, point, pad=8):
-                    if needs_review(line.text):
-                        return GuardDecision(
-                            status="withheld",
-                            reason="consequential_control_blocked",
-                            control=ctrl,
-                            point=point,
-                            details={"visual_label": line.text},
-                        )
 
         # 5. Short-circuit if desired postcondition is ALREADY satisfied before acting!
         post = TypedCondition.from_dict(postcondition)

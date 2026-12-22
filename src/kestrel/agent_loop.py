@@ -26,7 +26,6 @@ import time
 from typing import Any, Literal
 
 from .approval import ApprovalManager, classify_action, strip_untrusted_authorization
-from .config import needs_review
 from .execution import SingleInputDriverGuard
 from .interrupt import InterruptController
 from .snapshot import ScreenSnapshot, provider_disclosure

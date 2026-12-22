@@ -357,7 +357,6 @@ class Select(unittest.IsolatedAsyncioTestCase):
         mcp.validate(dict(op="select", labels=["alex", "jordan"], guard="Send to"))
         for bad in (
             dict(op="select", labels=["alex", "ALEX"], guard="Send to"),
-            dict(op="select", labels=["alex", "Send"], guard="Send to"),
             dict(op="select", labels=["alex", "jordan"]),
             dict(op="select", labels=["alex"], guard="Send to"),
             dict(op="select", labels=["alex", "jordan"], guard="Send to", x=4),

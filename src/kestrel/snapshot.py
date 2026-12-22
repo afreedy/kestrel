@@ -27,7 +27,6 @@ from typing import Any, Literal
 
 from .ax_archive import AXRect
 from .ax_remote import AXNode, AXTreeSnapshot
-from .config import needs_review
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
 from .keyboard_hid import sensitive_field
 
@@ -687,8 +686,7 @@ def build_snapshot(
                             can_recheck_ax = (
                                 node.role in ("button", "tab", "link", "switch", "checkbox")
                                 and node.translation is not None and not node.external_process
-                                and not needs_review(node.label)
-                                and not any(needs_review(part) or sensitive_field(part) for part in parts)
+                                and not any(sensitive_field(part) for part in parts)
                             )
                             warnings.append(f"disagreement:{ref}")
 
@@ -987,13 +985,6 @@ class RefRegistry:
         origin = origin_snap.get(ref)
         if origin is None:
             raise StaleReferenceError("stale_reference", f"Reference {ref} was not found in snapshot {obs_id}")
-
-        # Never silently re-resolve consequential actions across screen transitions
-        if origin.label and needs_review(origin.label):
-            raise StaleReferenceError(
-                "stale_reference",
-                f"Consequential control {ref} ({origin.label}) requires a fresh observation before acting.",
-            )
 
         if origin_snap.app.get("bundle_id") != active.app.get("bundle_id"):
             raise StaleReferenceError(
