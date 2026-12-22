@@ -191,6 +191,12 @@ def _unique_hint(screen, label, region):
     return lines[0]
 
 
+def _list_row(line, geom):
+    """A left-aligned row in the body, which may carry a switch that only accessibility can find."""
+    x, y = line.center
+    return geom.height // 7 < y < geom.height * 0.88 and line.box[0] < geom.width * 0.3
+
+
 def _field_for_hint(snapshot, screen, label, region):
     """Bind one exact visible hint to one empty, unlabeled editable control."""
     hint = _unique_hint(screen, label, region)
@@ -613,6 +619,18 @@ async def await_reaction(video, before, after, limit_s):
         if not same_view(before, current):
             return current, True
     return current, False
+
+
+def _line_fields(screen):
+    return {
+        "low_confidence": {
+            i: round(line.confidence, 2)
+            for i, line in enumerate(screen.lines[:80])
+            if line.confidence is not None and line.confidence < 0.9
+        },
+        "truncated": len(screen.lines) > 80,
+        "lines": [[line.text, *map(round, line.center)] for line in screen.lines][:80],
+    }
 
 
 async def preview(video, screen, *, typing=False, regions=None, fast=False, launch=False):
@@ -1081,7 +1099,16 @@ class Session:
         if (snap is None or snap.input_generation != self._input_generation
                 or not _has_ax_controls(snap)
                 or time.monotonic_ns() - arrived > cache_window_ms * 1e6):
+            # A fresh tree costs about a second on the phone. Coordinates need none, and text
+            # that is visible exactly once is tapped from the pixels in well under that.
+            if coord:
+                return a, "ocr:coordinates"
             screen = await self._raw_screen()
+            if a["op"] == "tap":
+                seen = await self._ensure_ocr_screen(screen)
+                line = _unique_hint(seen, label, parse_region(a.get("region"), geometry=geom))
+                if line is not None and not _list_row(line, geom):
+                    return a, "ocr:visible_text"
             snap, ax_error = await self._build_structured_snapshot(screen, view="elements")
         if not _has_ax_controls(snap):
             if ax_error:
@@ -1215,15 +1242,22 @@ class Session:
             "point_scale": geom.point_scale,
             "ms": round(1000 * (time.monotonic() - start)),
             "timing": asdict(timing) if timing else None,
-            "low_confidence": {
-                i: round(line.confidence, 2)
-                for i, line in enumerate(screen.lines[:80])
-                if line.confidence is not None and line.confidence < 0.9
-            },
-            "truncated": len(screen.lines) > 80,
-            "lines": [[line.text, *map(round, line.center)] for line in screen.lines][:80],
+            **_line_fields(screen),
             **encoded,
         }
+
+    async def add_lines(self, result):
+        """Fill in the text of a result whose frame has not been read yet.
+
+        Lazy OCR skips reading between steps. The agent still needs the text of the frame
+        it is handed, or it spends another call to get it.
+        """
+        screen = self.previous
+        if (result.get("frame") != self.token or result.get("lines") or screen is None
+                or getattr(screen, "ocr_ran", True) or not isinstance(screen.frame, Frame)):
+            return
+        self.previous = screen = await self._ensure_ocr_screen(screen)
+        result.update(_line_fields(screen))
 
     async def withheld(self, reason, start, *, candidates=(), args=None):
         screen = await asyncio.to_thread(self.device.video.screen)
@@ -2478,6 +2512,17 @@ class Session:
                         data = await self.snapshot(after_vis, start, timing)
                     finally:
                         self._defer_image = prev_defer
+            if not text_expect and not early_ax and getattr(b.video, "still", False) is not True:
+                # The frame above was taken right after the input, possibly mid-transition
+                # and before a slow tree read. Deliver the settled screen instead.
+                after_vis = await preview(b.video, await self._raw_screen())
+                prev_defer = self._defer_image
+                if post_view in ("elements", "changes_since") or a.get("include_image") is False:
+                    self._defer_image = True
+                try:
+                    data = await self.snapshot(after_vis, start, timing)
+                finally:
+                    self._defer_image = prev_defer
             data["executed"] = True
             data["verified"] = has_check and ver_res.met
             data["unverifiable"] = ver_res.unverifiable
@@ -3370,6 +3415,9 @@ async def serve(spare):
                     result["startup"] = {k: v for k, v in startup.items() if v is not None}
                     startup = None
                 cancelled = bool(request.get("_marker")) and not Path(request["_marker"]).exists()
+                if not cancelled:
+                    with suppress(Exception):
+                        await session.add_lines(result)
                 last_lines = compact_lines(result, last_lines, delivered=not cancelled)
                 print(json.dumps(result), flush=True)
                 request = await asyncio.to_thread(receive)

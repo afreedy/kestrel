@@ -597,7 +597,7 @@ class FastAXOptimizations(unittest.IsolatedAsyncioTestCase):
         confirm.assert_not_called()
         self.assertFalse(worker.request.call_args.args[0].get("clipboard", False))
 
-    async def test_persistent_ax_reader_retriggers_dump_without_reconnecting_and_closes_cleanly(self):
+    async def test_ax_reader_opens_a_new_connection_for_each_dump_and_closes_cleanly(self):
         from kestrel.execution import IsolatedAXReader
 
         reader = IsolatedAXReader()
@@ -627,11 +627,9 @@ class FastAXOptimizations(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(e1)
         self.assertIsNone(e2)
         self.assertIsNone(e3)
-        # Connected once, never retired, retriggered on subsequent dumps!
-        fake_client.connect.assert_awaited_once()
-        self.assertEqual(reader.retired_channels, 0)
-        retriggers = [c.kwargs["retrigger"] for c in fake_client.capture_subscribed_dump.await_args_list]
-        self.assertEqual(retriggers, [False, True, True])
+        # iOS ignores a repeat request on one connection, so every dump reconnects.
+        self.assertEqual(fake_client.connect.await_count, 3)
+        self.assertEqual(fake_client.close.await_count, 2)
 
         # Verify RemoteAXClient.close(fast=True) still invokes clientNeedsAccessibility: False.
         raw_client = RemoteAXClient(Mock())

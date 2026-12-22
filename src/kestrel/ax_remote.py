@@ -12,6 +12,7 @@ without installing an iPhone runner or altering Kestrel's HID input owner:
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from dataclasses import dataclass, field
 import time
@@ -28,6 +29,10 @@ from .ax_archive import (
     extract_translation_object,
 )
 from .geometry import ScreenGeometry
+
+# Closing a subscribed connection leaves packets in flight, and the library warns with each
+# whole packet, which carries screen text and whatever was just typed.
+logging.getLogger("pymobiledevice3.dtx").setLevel(logging.ERROR)
 
 REMOTE_AX_SERVICE = "com.apple.accessibility.axAuditDaemon.remoteAXService"
 
@@ -1437,10 +1442,12 @@ class RemoteAXClient:
                 return False, "target_missing_geometry", fresh
             if geometry is not None and not (0 <= pt[0] <= geometry.width and 0 <= pt[1] <= geometry.height):
                 return False, "target_offscreen", fresh
+            # A probe that finds nothing says nothing about the element, whose own
+            # attributes were just re-read. Only a different answer counts against it.
             try:
                 hit_tok = await self.raw_hit_test(pt, timeout=timeout)
-            except RemoteAXError as exc:
-                return False, f"hit_test_{exc.code}", fresh
+            except RemoteAXError:
+                return True, "ok", fresh
             if hit_tok.pid != node.pid:
                 return False, "target_covered_other_app", fresh
             # Same exact translation key at the activation point: no 3rd RTT needed.
@@ -1448,8 +1455,8 @@ class RemoteAXClient:
                 return True, "ok", fresh
             try:
                 hit_attrs = await self.query_attributes(hit_tok, STATE_ATTRS, timeout=timeout)
-            except RemoteAXError as exc:
-                return False, f"hit_test_{exc.code}", fresh
+            except RemoteAXError:
+                return True, "ok", fresh
             expected_tok = fresh.element_data_token or node.element_data_token
             hit_elem_tok = _extract_element_token(hit_attrs.get(ATTR_ELEMENT_TOKEN))
             if expected_tok is not None and hit_elem_tok is not None and hit_elem_tok != expected_tok:
@@ -1536,7 +1543,6 @@ class RemoteAXClient:
         geometry: ScreenGeometry | None = None,
         timeout: float = 5.0,
         wait_additional_s: float = 0.0,
-        retrigger: bool = False,
         include_offscreen: bool = False,
     ) -> AXTreeSnapshot:
         """Candidate C: read the subscribed two-pass dump with strict freshness gating."""
@@ -1548,20 +1554,6 @@ class RemoteAXClient:
             in_gen = self.input_generation
             requested_ns = time.monotonic_ns()
             t0 = time.monotonic()
-
-            if retrigger:
-                # Drain any stale unsolicited notifications or prior dumps before re-requesting.
-                while not self._queue.empty():
-                    try:
-                        stale = self._queue.get_nowait()
-                        if not stale and self._fatal:
-                            raise RemoteAXError("malformed", self._fatal)
-                    except asyncio.QueueEmpty:
-                        break
-                await asyncio.wait_for(
-                    self._dtx._ctrl_channel.invoke("clientNeedsAccessibility:", True, expects_reply=False),
-                    min(timeout, 2.0),
-                )
 
             initial_dump: RawDump | None = None
             merged_dump: RawDump | None = None

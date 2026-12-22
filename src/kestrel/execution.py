@@ -898,22 +898,23 @@ class IsolatedAXReader:
         mode: Literal["snapshot", "dump"] = "dump",
         timeout_s: float | None = None,
     ) -> tuple[AXTreeSnapshot | None, str | None]:
-        """Bounded AX read on one persistent connection; retires only on real errors."""
+        """Bounded AX read. Element reads share a connection; each full dump gets a new one."""
         budget = timeout_s if timeout_s is not None else self.read_timeout_s
         try:
-            fresh_conn = self._client is None or not self._client.connected
-            if fresh_conn:
+            # iOS sends a tree only to a new subscription. Asking again on the same
+            # connection returns nothing until the whole read budget runs out.
+            if mode == "dump" and self._dump_consumed:
+                await self.retire()
+            if self._client is None or not self._client.connected:
                 self._client = RemoteAXClient(rsd, transport=transport)
                 await asyncio.wait_for(self._client.connect(timeout=min(budget, 3.0)), budget)
                 self._dump_consumed = False
             if mode == "dump":
-                retrigger = self._dump_consumed and not fresh_conn
                 tree = await asyncio.wait_for(
                     self._client.capture_subscribed_dump(
                         geometry=geometry,
                         timeout=budget,
                         wait_additional_s=0.05,
-                        retrigger=retrigger,
                     ),
                     budget + 0.35,
                 )
