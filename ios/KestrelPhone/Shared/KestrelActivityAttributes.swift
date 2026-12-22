@@ -10,6 +10,8 @@ public struct KestrelActivityAttributes: ActivityAttributes {
         public var controlOwner: String
         public var macRequired: Bool
         public var listening: Bool
+        public var modelSummary: String
+        public var progress: Double
         public var countdownSeconds: Int?
 
         public init(
@@ -18,6 +20,8 @@ public struct KestrelActivityAttributes: ActivityAttributes {
             controlOwner: String,
             macRequired: Bool,
             listening: Bool,
+            modelSummary: String = "",
+            progress: Double = 0.25,
             countdownSeconds: Int? = nil
         ) {
             self.phase = phase
@@ -25,6 +29,8 @@ public struct KestrelActivityAttributes: ActivityAttributes {
             self.controlOwner = controlOwner
             self.macRequired = macRequired
             self.listening = listening
+            self.modelSummary = modelSummary
+            self.progress = max(0.05, min(progress, 1.0))
             self.countdownSeconds = countdownSeconds
         }
     }
@@ -37,7 +43,7 @@ public extension Notification.Name {
     static let kestrelPhoneStopRequested = Notification.Name("kestrel.phone.stopRequested")
 }
 
-/// Always-available Stop button inside Live Activity and Dynamic Island (Item 38).
+/// Always-available Stop button inside Live Activity and Dynamic Island.
 public struct StopKestrelLiveActivityIntent: LiveActivityIntent {
     public static let title: LocalizedStringResource = "Stop Kestrel"
     public static let isDiscoverable: Bool = false
@@ -45,7 +51,20 @@ public struct StopKestrelLiveActivityIntent: LiveActivityIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult {
+        KestrelDarwinStop.post()
         NotificationCenter.default.post(name: .kestrelPhoneStopRequested, object: nil)
+        let finalState = KestrelActivityAttributes.ContentState(
+            phase: "PAUSED",
+            currentStep: "Stopped by owner · Manual control active",
+            controlOwner: "manual",
+            macRequired: false,
+            listening: false,
+            modelSummary: "Manual control active",
+            progress: 0.12
+        )
+        for activity in Activity<KestrelActivityAttributes>.activities {
+            await activity.end(ActivityContent(state: finalState, staleDate: nil), dismissalPolicy: .immediate)
+        }
         return .result()
     }
 }

@@ -1,5 +1,10 @@
-"""Offline unit tests for optional Kestrel runner security, scoping, setup diagnostics, and driver guard."""
+"""Offline unit tests for optional Kestrel runner security, scoping, setup diagnostics, driver guard, and wire RPCs."""
 
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import threading
 import unittest
 
 from kestrel.execution import SingleInputDriverGuard
@@ -53,6 +58,65 @@ class TestRunnerPhase3(unittest.TestCase):
         self.assertGreaterEqual(len(rep["removal_instructions"]), 2)
         serialized = str(rep)
         self.assertNotIn("@", serialized)
+
+    def test_signed_action_rpcs_match_wire_protocol(self):
+        policy = RunnerSecurityPolicy(allow_lan_listener=False)
+        tok_id, secret = policy.issue_pairing_token("kestrel-mac", scope="full", remote_allowed=False)
+        seen: list[tuple[str, dict]] = []
+
+        class StubRunnerHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length)
+                got_tok = self.headers.get("X-Kestrel-Token-Id")
+                got_ts = self.headers.get("X-Kestrel-Timestamp") or ""
+                got_sig = self.headers.get("X-Kestrel-Signature") or ""
+                expected_sig = hmac.new(secret.encode("utf-8"), raw + got_ts.encode("utf-8"), hashlib.sha256).hexdigest()
+                if got_tok != tok_id or not hmac.compare_digest(got_sig, expected_sig):
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"jsonrpc":"2.0","error":{"code":"invalid_signature","message":"bad sig"}}')
+                    return
+                req = json.loads(raw.decode("utf-8"))
+                seen.append((req["method"], req.get("params", {})))
+                resp = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        httpd = HTTPServer(("127.0.0.1", 0), StubRunnerHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            guard = SingleInputDriverGuard("kestrel_runner")
+            client = KestrelRunnerClient(
+                host="127.0.0.1",
+                port=port,
+                policy=policy,
+                input_guard=guard,
+                token_id=tok_id,
+                raw_secret=secret,
+            )
+            self.assertEqual(client.tap(label="Stopwatch"), {"ok": True})
+            self.assertEqual(client.tap_points([{"x": 10, "y": 20}, {"x": 30, "y": 40}]), {"ok": True})
+            self.assertEqual(client.type_text("hello", clear=True, submit=False), {"ok": True})
+            self.assertEqual(client.swipe(200, 600, 200, 200, duration_ms=200), {"ok": True})
+            self.assertEqual(client.home(), {"ok": True})
+            self.assertEqual(client.launch("com.apple.mobiletimer"), {"ok": True})
+            self.assertEqual(client.stop(), {"ok": True})
+            with self.assertRaises(ValueError):
+                client.tap_points([{"x": 1, "y": 1}] * 33)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        self.assertEqual([m for m, _ in seen], ["tap", "tap_points", "type", "swipe", "home", "launch", "stop"])
 
 
 if __name__ == "__main__":
