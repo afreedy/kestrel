@@ -14,13 +14,20 @@ def checked_expectation(step):
     condition = step.get("expect")
     if not isinstance(condition, dict):
         return step
-    if not condition or any(not isinstance(v, str) or not v.strip() for v in condition.values()):
+    if not condition or any(
+        (isinstance(v, str) and not v.strip()) or (not isinstance(v, (str, bool)))
+        for v in condition.values()
+    ):
         raise ValueError("Provide a nonblank expectation")
     if "absent" in step or "remember_box" in step:
         raise ValueError("Do not combine structured expect with absent or remember_box")
     if semantic_target(step):
         return step
-    if set(condition) != {"absent"} or step.get("op") not in ("tap", "type", "observe", "wait_for", "swipe", "launch"):
+    if (
+        set(condition) != {"absent"}
+        or not isinstance(condition.get("absent"), str)
+        or step.get("op") not in ("tap", "type", "observe", "wait_for", "swipe", "launch")
+    ):
         raise ValueError("Use text or absent for this action. Structured control checks require a semantic tap or type")
     # Use the existing disappearance wait, which also rejects unreadable screens.
     action = dict(step)

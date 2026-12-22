@@ -251,9 +251,23 @@ def evaluate_semantic_expect(
 
     want_role = expect.get("role")
     want_label = expect.get("label")
+    want_label_equals = expect.get("label_equals")
     want_value = expect.get("value")
+    want_value_equals = expect.get("value_equals")
+    want_value_contains = expect.get("value_contains")
+    want_checked = expect.get("checked")
+    want_enabled = expect.get("enabled")
+    want_selected = expect.get("selected")
+    want_focused = expect.get("focused")
     want_ref = expect.get("ref")
     want_absent = expect.get("absent")
+    want_modal = expect.get("modal_state")
+    want_bundle = expect.get("bundle_id")
+
+    if want_bundle is not None and snapshot.app.get("bundle_id") != want_bundle:
+        return WaitEvaluation(False, f"bundle_mismatch:{want_bundle}")
+    if want_modal is not None and snapshot.modal_state != want_modal:
+        return WaitEvaluation(False, f"modal_state_mismatch:{want_modal}")
 
     if want_absent:
         if not any(c.visible is not False for c in snapshot.controls):
@@ -264,12 +278,47 @@ def evaluate_semantic_expect(
                 continue
             if c.role.casefold() == ab or (c.label and ab in c.label.casefold()):
                 return WaitEvaluation(False, f"expected_absent_still_present:{want_absent}")
-        if not any(k in expect for k in ("role", "label", "value", "ref")):
+        if not any(
+            k in expect
+            for k in (
+                "role",
+                "label",
+                "label_equals",
+                "value",
+                "value_equals",
+                "value_contains",
+                "checked",
+                "enabled",
+                "selected",
+                "focused",
+                "ref",
+            )
+        ):
             return WaitEvaluation(True)
 
+    control_keys = (
+        "role",
+        "label",
+        "label_equals",
+        "value",
+        "value_equals",
+        "value_contains",
+        "checked",
+        "enabled",
+        "selected",
+        "focused",
+        "ref",
+    )
+    if (want_bundle is not None or want_modal is not None) and not any(k in expect for k in control_keys):
+        return WaitEvaluation(True)
+
     if want_role == "sheet" and snapshot.modal_state == "sheet":
-        if not want_label and not want_value:
+        if not want_label and not want_label_equals and want_value is None and want_value_equals is None:
             return WaitEvaluation(True)
+
+    exact_value = want_value_equals if want_value_equals is not None else (
+        str(want_value) if want_value is not None else None
+    )
 
     for c in snapshot.controls:
         if c.visible is False:
@@ -278,9 +327,32 @@ def evaluate_semantic_expect(
             continue
         if want_role and c.role.casefold() != want_role.casefold():
             continue
+        if want_label_equals is not None and (not c.label or c.label.strip().casefold() != str(want_label_equals).strip().casefold()):
+            continue
         if want_label and (not c.label or want_label.casefold() not in c.label.casefold()):
             continue
-        if want_value is not None and (c.value is None or str(want_value) not in c.value):
+        # Strict exact equality for value/value_equals ("10" must NEVER match "100").
+        if exact_value is not None and (c.value is None or c.value != str(exact_value)):
+            continue
+        if want_value_contains is not None and (c.value is None or str(want_value_contains) not in c.value):
+            continue
+        if want_checked is not None:
+            raw_v = (c.value or "").strip().casefold()
+            if raw_v in ("1", "on", "true", "yes", "enabled", "checked"):
+                actual_checked: bool | None = True
+            elif raw_v in ("0", "off", "false", "no", "disabled", "unchecked"):
+                actual_checked = False
+            elif c.role in ("checkbox", "radio", "tab"):
+                actual_checked = c.selected
+            else:
+                actual_checked = None
+            if actual_checked is not bool(want_checked):
+                continue
+        if want_enabled is not None and c.enabled is not bool(want_enabled):
+            continue
+        if want_selected is not None and c.selected is not bool(want_selected):
+            continue
+        if want_focused is not None and c.focused is not bool(want_focused):
             continue
         return WaitEvaluation(True, matched_ref=c.ref)
 
@@ -397,6 +469,7 @@ def verify_text_entry_result(
     observed_value: str | None,
     *,
     ocr_text: str | None = None,
+    allow_contained: bool = False,
 ) -> dict[str, Any]:
     """Verify exact Unicode, emoji, multiline, or partial input before any retry (Item 22)."""
     expected = plan.expected_final_value or ""
@@ -406,7 +479,7 @@ def verify_text_entry_result(
         return {"verified": ok, "status": "cleared" if ok else "not_cleared", "retry_safe": False}
     if actual == expected:
         return {"verified": True, "status": "exact_match", "retry_safe": False}
-    if expected and expected in actual:
+    if allow_contained and expected and expected in actual:
         return {"verified": True, "status": "contained_match", "retry_safe": False}
     # Partial input detection: NEVER blindly retype when partial characters landed!
     if expected and actual and (expected.startswith(actual) or actual.startswith(expected[: min(4, len(expected))])):
@@ -751,20 +824,35 @@ class ActionReceipt:
     stage_ms: dict[str, float]
     reason: str | None = None
     recovery: str | None = None
+    outcome: Literal["already_satisfied", "verified", "withheld", "failed", "uncertain"] | None = None
+    unverifiable: bool = False
+    verify_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        resolved_outcome = self.outcome
+        if resolved_outcome is None:
+            resolved_outcome = {
+                "withheld": "withheld",
+                "verified": "verified",
+                "uncertain": "uncertain",
+                "dispatched": "verified" if not self.reason else "failed",
+            }.get(self.status, "uncertain")
         out: dict[str, Any] = {
             "op": self.op,
             "status": self.status,
-            "executed": self.status in ("dispatched", "verified", "uncertain"),
-            "verified": self.status == "verified",
-            "uncertain": self.status == "uncertain",
+            "outcome": resolved_outcome,
+            "executed": self.status in ("dispatched", "verified", "uncertain") and resolved_outcome != "already_satisfied",
+            "verified": self.status == "verified" or resolved_outcome == "already_satisfied",
+            "uncertain": self.status == "uncertain" or resolved_outcome == "uncertain",
+            "unverifiable": self.unverifiable,
             "chosen_source": self.chosen_source,
             "target": dict(self.target),
             "state_before": dict(self.state_before),
             "state_after": dict(self.state_after),
             "stage_ms": {k: round(float(v), 1) for k, v in self.stage_ms.items()},
         }
+        if self.verify_source:
+            out["verify_source"] = self.verify_source
         if self.reason:
             out["reason"] = self.reason
         if self.recovery:
@@ -908,3 +996,95 @@ class SingleInputDriverGuard:
     @property
     def uncertain_pending(self) -> bool:
         return self._uncertain_touch_pending
+
+
+class LiveAXManager:
+    """Manages a persistent AX notification subscription feeding a WorldModel, with polling fallback."""
+
+    def __init__(
+        self,
+        reader: IsolatedAXReader | None = None,
+        *,
+        stale_subscription_ms: float = 1500.0,
+    ):
+        self.reader = reader or IsolatedAXReader()
+        self.stale_subscription_ms = stale_subscription_ms
+        self._sub_client: RemoteAXClient | None = None
+        self._world = None
+        self.subscription_failures = 0
+
+    @property
+    def subscription_active(self) -> bool:
+        return bool(self._sub_client is not None and self._sub_client.subscription_active)
+
+    @property
+    def notification_count(self) -> int:
+        return self._sub_client.notification_count if self._sub_client is not None else 0
+
+    async def start(self, rsd, world, *, transport: str = "unknown", geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> bool:
+        """Start a dedicated subscribed AX stream pushing updates into `world`. Falls back cleanly."""
+        self._world = world
+        if self.subscription_active:
+            return True
+        try:
+            client = RemoteAXClient(rsd, transport=transport)
+            await asyncio.wait_for(client.connect(timeout=2.5), 3.0)
+            client.start_subscription(
+                lambda tree: world.ingest_ax(tree, mode="live_subscription"),
+                geometry=geometry,
+            )
+            self._sub_client = client
+            return True
+        except Exception as exc:
+            self.subscription_failures += 1
+            world.record_source_failure("ax", f"subscription_start_failed:{type(exc).__name__}")
+            return False
+
+    def mark_input(self) -> None:
+        self.reader.mark_input()
+        if self._sub_client is not None:
+            self._sub_client.mark_input()
+
+    async def get_fresh_tree(
+        self,
+        rsd,
+        world,
+        *,
+        transport: str = "unknown",
+        geometry: ScreenGeometry = DEFAULT_GEOMETRY,
+        mode: Literal["snapshot", "dump"] = "snapshot",
+        timeout_s: float | None = None,
+    ) -> tuple[AXTreeSnapshot | None, str | None]:
+        """Return a fresh live-subscribed AX tree if current, else fall back to bounded polling."""
+        ax_obs = world.observation("ax")
+        if (
+            self.subscription_active
+            and world.latest_ax is not None
+            and ax_obs is not None
+            and ax_obs.valid
+            and ax_obs.input_generation == world.input_generation
+            and ax_obs.age_ms() <= self.stale_subscription_ms
+        ):
+            return world.latest_ax, None
+
+        tree, err = await self.reader.read_snapshot(
+            rsd,
+            transport=transport,
+            geometry=geometry,
+            mode=mode,
+            timeout_s=timeout_s,
+        )
+        if tree is not None:
+            world.ingest_ax(tree, mode=f"polling:{mode}", rebuild_snapshot=False)
+        elif err:
+            world.record_source_failure("ax", err)
+        return tree, err
+
+    async def stop(self) -> None:
+        client, self._sub_client = self._sub_client, None
+        if client is not None:
+            try:
+                await asyncio.wait_for(client.close(), 1.5)
+            except Exception:
+                pass
+        await self.reader.retire()

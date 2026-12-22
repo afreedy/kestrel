@@ -51,6 +51,10 @@ EXAMPLES = {
     "draft_in_reviewed_chat": {"op": "type", "label": "Message", "guard": "Sam", "text": "Hello"},
     "check_existing_draft": {"op": "prepare_message", "frame": "latest-frame", "recipient": "Sam",
                              "text": "Hello", "field_box": [60, 700, 260, 740], "x": 330, "y": 720},
+    "turn_off_alarms": {"op": "set_all", "scope": "Clock.Alarms", "target": {"role": "switch", "checked": True},
+                        "desired": {"checked": False}, "max_actions": 30, "stop_on_ambiguity": True},
+    "verified_control_goal": {"op": "goal", "target": {"role": "switch", "label": "6:00 AM"},
+                              "precondition": {"checked": True}, "postcondition": {"checked": False}},
 }
 
 output_lock = threading.Lock()
@@ -78,6 +82,8 @@ def interruptible(args: dict) -> bool:
         "wait_for",
         "routine",
         "batch",
+        "goal",
+        "set_all",
         "sample",
         "observe",
         "swipe",
@@ -188,9 +194,11 @@ class MCPServer:
         """Choose input after binding variables. Clipboard permission lasts one call."""
         paste = []
         for step in args.get("steps", [args]):
-            if step.get("op") != "type":
+            is_type_goal = step.get("op") == "goal" and step.get("goal_action") == "type"
+            if step.get("op") != "type" and not is_type_goal:
                 continue
-            if any(sensitive_field(step.get(k)) for k in ("label", "near", "guard")):
+            target = step.get("target") if is_type_goal and isinstance(step.get("target"), dict) else step
+            if any(sensitive_field(target.get(k)) for k in ("label", "exact_label", "near", "guard")):
                 return "handoff_required"
             value = step["text"]
             if step.get("clipboard") is False or not prefer_paste(value):

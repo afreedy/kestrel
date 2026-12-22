@@ -520,6 +520,7 @@ def build_snapshot(
     expected_bundle: str | None = None,
     text_limit: int = 240,
     display_orientation: str = "rot0",
+    include_keyboard_keys: bool = False,
 ) -> ScreenSnapshot:
     """Fuse native AX tree + Mirror/still Vision screen into one unified ScreenSnapshot."""
     t0 = time.monotonic()
@@ -748,12 +749,19 @@ def build_snapshot(
         warnings.append("sparse_ax_tree_vision_fallback")
 
     # Build compact visible list (Item 11): suppress duplicate child text without dropping actionable parent
+    # and filter individual software keyboard keys unless explicitly requested.
     by_ref = {c.ref: c for c in controls}
+    has_non_key_controls = any(
+        c.role not in ("application", "key") and c.visible is not False and c.visible_bounds is not None
+        for c in controls
+    )
     compact_refs: list[str] = []
     for c in controls:
         if c.role == "application":
             continue
         if c.visible is False or c.visible_bounds is None:
+            continue
+        if not include_keyboard_keys and has_non_key_controls and c.role == "key":
             continue
         # Drop pure decorative containers with no text, identifier, or actionable traits
         if not c.actionable and not c.label and not c.value and not c.identifier and not c.placeholder:
