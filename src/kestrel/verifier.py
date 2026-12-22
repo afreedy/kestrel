@@ -31,7 +31,7 @@ def parse_checked_state(control: ControlNode) -> bool | None:
             return True
         if v in _FALSE_VALUES:
             return False
-    if control.role in ("checkbox", "radio", "tab") and control.selected is not None:
+    if control.role in ("checkbox", "radio") and control.selected is not None:
         return control.selected
     return None
 
@@ -457,19 +457,24 @@ class VerifyRouter:
             ok, reason = _control_matches_condition(same, cond)
             ch: VerifyChannel = "ax_state" if same.source in ("ax", "fused") else "ocr"
             if ok:
+                ev: dict[str, Any] = {
+                    "ref": same.ref,
+                    "role": same.role,
+                    "label": same.label,
+                    "value": same.value if not same.redacted else "[redacted]",
+                }
+                checked_val = parse_checked_state(same)
+                if checked_val is not None:
+                    ev["checked"] = checked_val
+                if same.selected is not None:
+                    ev["selected"] = same.selected
                 return VerificationResult(
                     met=True,
                     outcome="verified",
                     channel=ch,
                     confidence=0.98 if ch == "ax_state" else 0.82,
                     matched_ref=same.ref,
-                    evidence={
-                        "ref": same.ref,
-                        "role": same.role,
-                        "label": same.label,
-                        "value": same.value if not same.redacted else "[redacted]",
-                        "checked": parse_checked_state(same),
-                    },
+                    evidence=ev,
                 )
             # Distinguish missing state info (uncertain) from proven wrong value (failed)
             outcome: OutcomeStatus = "uncertain" if reason == "checked_state_unknown" else "failed"

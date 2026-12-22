@@ -1068,6 +1068,9 @@ class TestP1GoalExecutorAndP2P3Features(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(res_wc["executed"])
                 self.assertTrue(res_wc["verified"])
                 self.assertEqual(selected_tab[0], "World Clock")
+                self.assertTrue(res_wc["verification"]["evidence"].get("selected"))
+                self.assertNotIn("checked", res_wc["verification"]["evidence"])
+                self.assertEqual(sess._input_generation, sess.world.input_generation)
 
     def test_worker_keeps_live_session_for_in_session_capture_switch_and_status_bar_not_banner(self):
         # 1. Worker keeps open proc on capture switch instead of killing it first

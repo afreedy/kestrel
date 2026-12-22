@@ -1458,7 +1458,7 @@ class Session:
             )
             final_vis = self.world.latest_screen if hasattr(self.world.latest_screen, "lines") else await asyncio.to_thread(b.video.screen)
             snap_data = await self.snapshot(final_vis, start)
-            return {**snap_data, **goal_res}
+            return {**snap_data, **goal_res, "frame": snap_data["frame"]}
 
         if op == "goal":
             goal_payload = dict(a)
@@ -1472,7 +1472,7 @@ class Session:
             )
             final_vis = self.world.latest_screen if hasattr(self.world.latest_screen, "lines") else await asyncio.to_thread(b.video.screen)
             snap_data = await self.snapshot(final_vis, start)
-            return {**snap_data, **goal_res}
+            return {**snap_data, **goal_res, "frame": snap_data["frame"]}
 
         if plans.semantic_target(a):
             if "frame" in a and a["frame"] != self.token:
@@ -1767,8 +1767,7 @@ class Session:
         ):
             if "frame" in a and self.token and a["frame"] != self.token:
                 return await self.withheld("stale_frame", start)
-            self._input_generation += 1
-            self.ax_reader.mark_input()
+            self._note_input_dispatched("tap_fast")
             timing = await b.tap_fast(a["x"], a["y"])
             self.token = secrets.token_hex(8)
             return {
@@ -1797,8 +1796,7 @@ class Session:
         ):
             await b.apps.launch_application(bundle, kill_existing=False)
             self.last_launch = bundle
-            self._input_generation += 1
-            self.ax_reader.mark_input()
+            self._note_input_dispatched("launch")
             self.token = secrets.token_hex(8)
             return {
                 "frame": self.token,
@@ -2148,8 +2146,7 @@ class Session:
             self._defer_image = prev_defer
         data.update(executed=bool(timing), verified=verified)
         if timing:
-            self._input_generation += 1
-            self.ax_reader.mark_input()
+            self._note_input_dispatched(op)
         if op == "observe" and a.get("view") and a["view"] != "legacy":
             view_mode = a["view"]
             prev_snap = (
