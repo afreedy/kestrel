@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from kestrel.ax_archive import AXTranslationObject
+from kestrel.config import BUILD
+from kestrel.mcp_server import MCPServer
 from kestrel.ax_remote import AXAppInfo, AXNode, AXTreeSnapshot
 from kestrel.bridge import Result
 from kestrel.screen import Line
@@ -148,6 +152,91 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(args["_auto_routed"])
         self.assertNotIn("label", args)
 
+    def _standalone(self, action):
+        worker = Mock()
+        worker.request.return_value = {"frame": "f"}
+        server = MCPServer(worker, confirm=Mock(return_value=True))
+        server.interrupts.create_marker("1")
+        self.addCleanup(server.interrupts.finish_marker, "1")
+        server.handle_call({"_batch_id": 1, "arguments": action})
+        request = worker.request.call_args.args[0]
+        self.assertIn("_marker", request)
+        return dict(request, _build=BUILD, _progress=False)
+
+    async def test_standalone_dispatch_tap_with_worker_metadata(self):
+        req = self._standalone(dict(op="tap", label="World Clock", close=True))
+        result = await self.sess.batch(req)
+        self.assertEqual(result.get("routed"), "ax", result)
+        self.assertTrue(result["verified"])
+        self.assertEqual(len(self.taps), 1)
+
+    async def test_marker_remains_active_for_coordinate_taps(self):
+        self.sess.previous, self.sess.token = _make_screen(), "f1"
+        req = self._standalone(dict(op="tap", frame="f1", x=300, y=TAB_Y))
+        original = self.sess.device.tap_fast
+
+        async def checked(*args):
+            self.assertIsNone(self.sess.device.before_input())
+            result = await original(*args)
+            os.unlink(req["_marker"])
+            self.assertEqual(self.sess.device.before_input(), "interrupted")
+            return result
+
+        self.sess.device.tap_fast = checked
+        result = await self.sess.batch(req)
+        self.assertEqual(result.get("routed"), "ax", result)
+        self.assertEqual(len(self.taps), 1)
+
+    def _row(self, title, *lines):
+        node = replace(_node("row", "button", title, (0, 121, 440, 76)),
+                       translation=AXTranslationObject(pid=1, object_id=2))
+        self.nodes = (node,)
+        self.sess.device.video.screen = Mock(side_effect=lambda *a, **kw: _make_screen(lines))
+        self.sess.ax_reader.revalidate.return_value = (True, "ok", node)
+        return node
+
+    async def test_row_title_is_not_compared_to_the_entire_row(self):
+        self._row("River Park\nmuted", Line("River Park", (80, 130, 170, 150), 0.99),
+                  Line("New photo", (80, 155, 180, 175), 0.99),
+                  Line("10:41", (350, 130, 410, 150), 0.99))
+        snap, _ = await self.sess._build_structured_snapshot(self.sess.device.video.screen())
+        self.assertIsNone(snap.controls[0].disagreement)
+        self.assertEqual((await self.sess._auto_route(dict(op="tap", label="River Park")))[1], "ax")
+        result = await self.sess.run(dict(op="tap", ref=snap.controls[0].ref))
+        self.assertTrue(result["executed"])
+        self.assertEqual(len(self.taps), 1)
+
+    async def test_whole_ax_title_works_without_matching_ocr_but_not_a_prefix(self):
+        self._row("River Park\nmuted", Line("Rlver Pqrk", (80, 130, 170, 150), 0.99))
+        for label, expected in (("River Park", "ax"), ("River", "ocr:target_not_found")):
+            self.assertEqual((await self.sess._auto_route(dict(op="tap", label=label)))[1], expected)
+
+    async def test_duplicate_ax_titles_are_ambiguous(self):
+        self.nodes = (_node("a", "button", "River Park\nopen", (10, 120, 360, 60)),
+                      _node("b", "button", "River Park\nclosed", (10, 200, 360, 60)))
+        _, route = await self.sess._auto_route(dict(op="tap", label="River Park"))
+        self.assertEqual(route, "ocr:ambiguous_target")
+
+    async def test_ax_revalidation_outweighs_misread_text(self):
+        self._row("River Park", Line("Rlver Pqrk", (80, 130, 170, 150), 0.99))
+        result = await self.sess.run(dict(op="tap", label="River Park"))
+        self.assertEqual(result.get("routed"), "ax")
+        self.sess.ax_reader.revalidate.assert_awaited_once()
+        self.assertEqual(len(self.taps), 1)
+
+    async def test_moved_row_with_mismatched_text_is_withheld(self):
+        node = self._row("River Park", Line("Rlver Pqrk", (80, 130, 170, 150), 0.9))
+        self.sess.ax_reader.revalidate.return_value = (True, "ok", replace(node, frame=(0, 260, 440, 76)))
+        result = await self.sess.run(dict(op="tap", label="River Park"))
+        self.assertEqual(result.get("error"), "source_disagreement")
+        self.assertFalse(self.taps)
+
+    async def test_consequential_conflict_never_downgrades_to_ocr(self):
+        self._row("Cancel", Line("Delete Account", (80, 130, 220, 150), 0.95))
+        result = await self.sess.run(dict(op="tap", label="Cancel"))
+        self.assertEqual(result.get("error"), "source_disagreement")
+        self.assertFalse(self.taps)
+
     async def test_empty_screen_does_not_disable_an_app(self):
         self.nodes = ()
         self.sess.last_launch = "com.example.canvas"
@@ -167,14 +256,14 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         def tree(*args, **kwargs):
             field = _node("f", "search_field", None, (80, 100, 300, 40))
             if typed:
-                from dataclasses import replace
                 field = replace(field, value=typed[-1])
             return self._tree_with((field,)), None
 
         self.sess.device.focus_and_type_fast = enter
         self.sess.device.video.screen = Mock(side_effect=lambda *a, **kw: _make_screen((hint,) if not typed else ()))
         self.sess.live_ax.get_fresh_tree = AsyncMock(side_effect=tree)
-        res = await self.sess.run(dict(op="type", label="Find products", text="coffee"))
+        request = self._standalone(dict(op="type", label="Find products", region="top", text="coffee"))
+        res = await self.sess.batch(request)
         self.assertEqual(res.get("routed"), "ax", res)
         self.assertTrue(res["verified"])
         self.assertEqual(res["verification"]["source"], "ax_state")
@@ -191,7 +280,6 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         self.sess.device.focus_and_type_fast.assert_not_awaited()
 
     async def test_hint_does_not_guess_ambiguous_secure_or_occupied_fields(self):
-        from dataclasses import replace
         from kestrel.session import _field_for_hint
         field = _node("f", "text_field", None, (80, 100, 300, 40))
         hint = Line("Reply", (92, 108, 147, 130), 1.0)

@@ -140,8 +140,12 @@ def _same_control(snapshot, ctrl):
     return None
 
 
+# Worker envelope fields have already been consumed by the transport and
+# cancellation checks. Never ignore unknown keys or approval/verification data.
+ROUTING_METADATA = frozenset({"_marker", "_build", "_progress", "close", "capture"})
+
 # Keys a plain label tap or type may carry and still be routed through the AX world model.
-# Anything else (coordinates, near, strict, conditions, captures, visual checks) keeps the OCR path.
+# Anything else (coordinates, near, strict, conditions, visual checks) keeps the OCR path.
 AUTO_ROUTE_KEYS = frozenset({
     "op", "label", "region", "text", "clipboard", "multiline", "mode", "expect", "frame",
     "guard", "wait_ms", "_menu_label", "_anticipated",
@@ -964,7 +968,7 @@ class Session:
             return a, None
         if os.getenv("KESTREL_AUTO_AX", "1") == "0":
             return a, "ocr:disabled"
-        if set(a) - (COORD_ROUTE_KEYS if coord else AUTO_ROUTE_KEYS):
+        if set(a) - ROUTING_METADATA - (COORD_ROUTE_KEYS if coord else AUTO_ROUTE_KEYS):
             return a, "ocr:args"
         label = a.get("label")
         if label and (needs_review(label) or sensitive_field(label)):
@@ -1000,7 +1004,7 @@ class Session:
             ctrl = _control_at(snap, point)
             if ctrl is None:
                 return a, "ocr:no_control_at_point"
-            if ctrl.disagreement:
+            if ctrl.disagreement and not ctrl.can_recheck_ax:
                 return a, "ocr:source_disagreement"
             if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
                 return a, "ocr:review_label"
@@ -1014,6 +1018,7 @@ class Session:
             snap,
             registry=self.refs,
             geometry=geom,
+            live_tap=a["op"] == "tap", match_row_title=a["op"] == "tap",
         )
         if isinstance(res, SemanticMiss) and res.reason == "target_not_found" and a["op"] == "type":
             # A field's visible hint may exist only in the pixels. Resolve it to
@@ -1028,6 +1033,8 @@ class Session:
         ctrl = res.control
         if ctrl.source not in ("ax", "fused"):
             return a, "ocr:vision_only"
+        if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
+            return a, "ocr:review_label"
         if a["op"] == "type" and ctrl.value and not ctrl.value_matches_placeholder:
             # The OCR path types at the cursor. The semantic path refuses to replace text.
             return a, "ocr:field_has_value"
@@ -1678,6 +1685,8 @@ class Session:
             except (TimeoutError, RuntimeError) as exc:
                 # A failed AX read never blocks the OCR path.
                 self._route_note = f"ocr:{type(exc).__name__}"
+            if self._route_note == "ocr:source_disagreement":
+                return await self.withheld("source_disagreement", start, args=a)
         if plans.semantic_target(a):
             if "frame" in a and a["frame"] != self.token:
                 return await self.withheld("stale_frame", start)
@@ -1700,7 +1709,9 @@ class Session:
                 region=parse_region(a.get("region"), geometry=geom),
                 index=a.get("index"),
             )
-            sem_res = resolve_semantic_target(query, active_snap, registry=self.refs, geometry=geom)
+            live_tap = op == "tap" and not a.get("strict") and not a.get("_reviewed_frame")
+            sem_res = resolve_semantic_target(query, active_snap, registry=self.refs, geometry=geom,
+                                              live_tap=live_tap)
             if isinstance(sem_res, SemanticMiss) and sem_res.reason == "source_disagreement":
                 # AX and the video frame disagree, usually because the frame lags a transition AX
                 # already reports. Wait for one newer frame and re-fuse once before giving up.
@@ -1792,16 +1803,27 @@ class Session:
             snap_age_s = (time.monotonic_ns() - int(active_snap.timestamps.get("built_ns", 0))) / 1e9 if active_snap.timestamps.get("built_ns") else 999.0
             need_reval = bool(
                 is_consequential
+                or ctrl.can_recheck_ax
                 or a.get("strict")
                 or a.get("revalidate")
                 or not fast_mode
                 or a.get("ref")
                 or snap_age_s > 5.0
             )
+            if ctrl.can_recheck_ax and (ctrl.ax_node is None or rsd is None):
+                return await self.withheld("source_disagreement", start, args=a)
             if need_reval and ctrl.ax_node is not None and rsd is not None:
-                ok_reval, reval_reason, _ = await self.ax_reader.revalidate(
+                ok_reval, reval_reason, fresh = await self.ax_reader.revalidate(
                     rsd, ctrl.ax_node, geometry=geom
                 )
+                if ok_reval and ctrl.can_recheck_ax:
+                    # Never let an old point win when a row moved or was recycled.
+                    x, y = a.get("_tap_point") or sem_res.point
+                    box = fresh.box if fresh is not None else None
+                    if (not box or fresh.label != ctrl.ax_node.label or fresh.pid != ctrl.ax_node.pid
+                            or fresh.secure or fresh.external_process or fresh.role != ctrl.ax_node.role
+                            or not (box[0] <= x <= box[2] and box[1] <= y <= box[3])):
+                        ok_reval, reval_reason = False, "source_disagreement"
                 if not ok_reval:
                     out = await self.withheld(reval_reason, start, args=a)
                     out["receipt"] = ActionReceipt(

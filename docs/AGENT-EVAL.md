@@ -6,6 +6,8 @@ Kestrel can route ordinary label taps, label typing and coordinate taps through 
 - `routed: "ocr:<reason>"` means it stayed on the OCR path, and the reason says why. For example, `target_not_found`, `ambiguous_target`, `no_control_at_point`, `review_label`, `args` or `no_ax_controls`.
 - A batch result also carries `routed: {"ax": n, "ocr": m}`.
 
+For ordinary taps, accessibility identifies the control. A label tap can match a unique first line of a multiline accessibility label. OCR may read a different string, especially when a row includes a preview and timestamp. Kestrel can resolve that conflict with a fresh accessibility identity and hit test. Sensitive fields, review actions and unresolved conflicts keep their safeguards.
+
 If a field has no accessibility label, the router can match a unique visible hint inside an empty editable field. It rechecks the hint and the accessibility target before typing. An empty observation no longer disables accessibility for the rest of the app session.
 
 For capture diagnostics, inspect `live_ax.last_decision` on an elements observation. `subscription` used a fresh push. `dump_after:no_ax_hit` means the initial point missed and the reader tried a separate tree dump. Check the returned sources to see whether it succeeded.

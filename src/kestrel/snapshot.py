@@ -167,6 +167,8 @@ class ControlNode:
     source: Literal["ax", "vision", "fused"] = "vision"
     inferred_fields: tuple[str, ...] = ()
     disagreement: str | None = None
+    # Only the live input path can settle an ordinary OCR mismatch using AX.
+    can_recheck_ax: bool = False
     external_process: bool = False
     value_matches_placeholder: bool = False
     redacted: bool = False
@@ -641,6 +643,7 @@ def build_snapshot(
             # Skip full-screen application/container nodes so sparse AX trees preserve Vision fallback.
             source: Literal["ax", "vision", "fused"] = "ax"
             disagreement: str | None = None
+            can_recheck_ax = False
             is_leaf_or_control = (not node.is_application) and (
                 not node.children or node.role in ACTIONABLE_ROLES
             )
@@ -659,11 +662,16 @@ def build_snapshot(
                     # Only flag when OCR reads distinct multi-letter words (>=3 letters) so symbols
                     # like "+", "×", "=" never falsely conflict with spoken AX labels ("Add", "Equals").
                     if not node.children and node.label and not secure:
-                        ocr_joined = " ".join(ln.text.strip() for _, ln in overlapping).casefold()
+                        parts = [" ".join(ln.text.casefold().split()) for _, ln in overlapping]
+                        ocr_joined = " ".join(parts)
                         ocr_letters = "".join(ch for ch in ocr_joined if ch.isalpha())
-                        ax_norm = node.label.strip().casefold()
+                        ax_norm = " ".join(node.label.casefold().split())
                         ax_val = (value or "").strip().casefold()
-                        matches_label = (ax_norm in ocr_joined) or (ocr_joined in ax_norm)
+                        # A single accessible row can contain a title, preview and timestamp.
+                        # Its title alone may be the visible part of a longer spoken label.
+                        title = " ".join(node.label.splitlines()[0].casefold().split())
+                        title_matches = len(title) >= 3 and title in parts
+                        matches_label = title_matches or ax_norm in ocr_joined or ocr_joined in ax_norm
                         matches_val = bool(ax_val) and ((ax_val in ocr_joined) or (ocr_joined in ax_val))
                         # Empty text fields render their placeholder, which can differ from the AX label.
                         ax_ph = (placeholder or "").strip().casefold()
@@ -676,6 +684,12 @@ def build_snapshot(
                             and not matches_ph
                         ):
                             disagreement = "ax_vision_text_mismatch"
+                            can_recheck_ax = (
+                                node.role in ("button", "tab", "link", "switch", "checkbox")
+                                and node.translation is not None and not node.external_process
+                                and not needs_review(node.label)
+                                and not any(needs_review(part) or sensitive_field(part) for part in parts)
+                            )
                             warnings.append(f"disagreement:{ref}")
 
             act_pt = node.activation_point
@@ -711,6 +725,7 @@ def build_snapshot(
                     source=source,
                     inferred_fields=node.inferred_fields,
                     disagreement=disagreement,
+                    can_recheck_ax=can_recheck_ax,
                     external_process=node.external_process,
                     value_matches_placeholder=val_is_placeholder,
                     redacted=redacted,
