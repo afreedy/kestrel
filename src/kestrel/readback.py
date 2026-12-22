@@ -1,5 +1,6 @@
 """Field evidence from the current layout, in portrait points."""
 
+from collections import Counter
 import re
 
 from PIL import ImageChops, ImageStat
@@ -257,8 +258,50 @@ def protected_target(previous, current, a):
     return Match((x, y), button, "scoped_point")
 
 
+def multiline_lines(before, after, text):
+    """Count pasted lines that now read as new OCR lines, and how many lines were wanted.
+
+    A pasted block can outgrow the rows next to the tap point, and some apps split it into
+    separate rows and re-sort them (Reminders). Each line must appear more often than it did
+    before the paste, so text that was already on screen never counts as landed.
+    """
+    wanted = Counter(line.strip() for line in text.split("\n") if line.strip())
+
+    def seen(s, value):
+        if s is None:
+            return 0
+        return sum(
+            1
+            for l in s.lines
+            if (l.confidence is None or l.confidence >= 0.7) and same_value(l.text.strip(), value)
+        )
+
+    landed = sum(min(n, max(0, seen(after, v) - seen(before, v))) for v, n in wanted.items())
+    total = sum(wanted.values())
+    if landed == total - 1 and len(last := text.rstrip("\n").rsplit("\n", 1)[-1].strip()) >= 3:
+        # The caret sits against the final character and OCR often reads the pair as one glyph,
+        # e.g. "Low 26°C|" as "Low 26°Q". Paste carries exact text, so accept a final line that
+        # differs only in its last character when every other line matched exactly.
+        def caret(s):
+            return sum(
+                1
+                for l in (s.lines if s is not None else ())
+                if (l.confidence is None or l.confidence >= 0.7)
+                and len(t := l.text.strip()) == len(last)
+                and t[:-1] == last[:-1]
+                and t != last
+            )
+
+        if seen(after, last) - seen(before, last) < wanted[last] and caret(after) > caret(before):
+            landed += 1
+    return landed, total
+
+
 def typed_value(before, after, a, point):
     """Track keyboard reflow only when nearby and wider layout motion agree."""
+    if "\n" in a["text"]:
+        landed, wanted = multiline_lines(before, after, a["text"])
+        return bool(wanted) and landed == wanted
     if before and field_matches(before, a, point):
         return False
     if not before or "field_box" in a:
@@ -285,6 +328,8 @@ RECOVERY = {
     "acting; do not retype.",
     "partial": "Only part of the intended text is visible. Do not send or append. Inspect the whole draft before replacing it.",
     "absent": "The value is not visible. Check focus in the returned frame before typing once more.",
+    "lines_partial": "Some pasted lines are visible and OCR could not read the rest. The paste probably landed. "
+    "Inspect the field; do not retype.",
 }
 
 
@@ -318,6 +363,11 @@ def diagnose(before, after, a, point):
     import difflib
 
     text = a["text"]
+    if "\n" in text:
+        landed, wanted = multiline_lines(before, after, text)
+        if landed == 0:
+            return {"status": "absent", "lines": [0, wanted]}
+        return {"status": "lines_partial", "lines": [landed, wanted]}
     if before is not None and field_matches(before, a, point):
         return {"status": "already_present"}
     x, y = point

@@ -1,5 +1,9 @@
 """Offline tests for Phase 2 engine protocol extensions, handoff coordinator, and unified approvals."""
 
+import os
+
+os.environ.setdefault("KESTREL_ADOPTION_LOG", "0")  # serve() must not write to the owner's adoption log
+
 import io
 import json
 import unittest

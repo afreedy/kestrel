@@ -81,7 +81,7 @@ from .goal_executor import GoalExecutor
 from .guards import PreconditionGuard
 from .recovery import RecoveryEngine
 from .route_memory import RouteMemory, compute_screen_key
-from .verifier import TypedCondition, VerifyRouter
+from .verifier import TypedCondition, VerificationResult, VerifyRouter, parse_checked_state
 from .world_model import WorldModel
 from .video import Frame, Video
 from .wireless import (
@@ -120,6 +120,53 @@ def paired_device() -> str:
         return _paired_device()
     except LookupError as exc:
         raise Refused("Missing paired iPhone identity") from exc
+
+
+def _same_control(snapshot, ctrl):
+    """Find `ctrl` again on a later snapshot by AX identity, else by role, label and position."""
+    if snapshot is None or ctrl is None:
+        return None
+    key = getattr(getattr(ctrl, "ax_node", None), "key", None)
+    if key is not None:
+        for c in snapshot.controls:
+            if getattr(getattr(c, "ax_node", None), "key", None) == key:
+                return c
+    center = ctrl.center
+    for c in snapshot.controls:
+        if c.role != ctrl.role or c.label != ctrl.label or c.center is None or center is None:
+            continue
+        if abs(c.center[0] - center[0]) <= 24 and abs(c.center[1] - center[1]) <= 24:
+            return c
+    return None
+
+
+# Keys a plain label tap or type may carry and still be routed through the AX world model.
+# Anything else (coordinates, near, strict, conditions, captures, visual checks) keeps the OCR path.
+AUTO_ROUTE_KEYS = frozenset({
+    "op", "label", "region", "text", "clipboard", "multiline", "mode", "expect", "frame",
+    "guard", "wait_ms", "_menu_label", "_anticipated",
+})
+
+
+COORD_ROUTE_KEYS = frozenset({"op", "x", "y", "frame", "expect", "guard", "wait_ms"})
+
+
+def _control_at(snapshot, point):
+    """Smallest actionable AX control containing `point`, or None if none or tied."""
+    x, y = point
+    hits = []
+    for c in snapshot.controls:
+        box = c.visible_bounds
+        if box is None or c.role == "application" or c.source not in ("ax", "fused") or not c.actionable:
+            continue
+        if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+            hits.append(((box[2] - box[0]) * (box[3] - box[1]), c))
+    if not hits:
+        return None
+    hits.sort(key=lambda h: h[0])
+    if len(hits) > 1 and hits[1][0] == hits[0][0] and hits[1][1].visible_bounds == hits[0][1].visible_bounds:
+        return None
+    return hits[0][1]
 
 
 def safe_error(exc):
@@ -632,6 +679,8 @@ class Session:
         initial_mode = "still" if getattr(getattr(self.device, "video", None), "still", False) is True else "video"
         self.capture_manager = CaptureModeManager(initial_mode)
         self._live_ax_start_task: asyncio.Task | None = None
+        self._auto_ax_off: set[str] = set()
+        self._route_note: str | None = None
 
     def start_live_ax(self, *, transport: str = "unknown") -> None:
         """Start persistent AX notification streaming concurrently without adding cold-start latency."""
@@ -859,6 +908,99 @@ class Session:
         if self._deadline is None:
             return default
         return max(0.15, min(default, self._deadline - time.monotonic()))
+
+    async def _next_screen(self, since_ns, timeout):
+        video = self.device.video
+        if getattr(video, "still", False) is True:
+            return await asyncio.to_thread(video.screen, since_ns)
+        return await asyncio.to_thread(video.screen, since_ns, timeout)
+
+    async def _wait_screen(self, screen, check, timeout_s):
+        """Return the first screen passing `check` within `timeout_s`, else the newest seen."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while not check(screen) and time.monotonic() < deadline:
+            since = getattr(screen, "arrived_ns", None) or time.monotonic_ns()
+            try:
+                screen = await self._next_screen(since, max(0.05, deadline - time.monotonic()))
+            except TimeoutError:
+                break
+        return screen
+
+    async def _auto_route(self, a):
+        """Route a plain label tap or type through the AX world model when one AX control matches.
+
+        Returns `(args, note)`. `note` is "ax" when routed, "ocr:<reason>" when it stays on the
+        OCR path, or None when routing does not apply. Routing never widens what the OCR path
+        allows: consequential or sensitive labels, still capture and unusual arguments stay put.
+        """
+        if a.get("op") not in ("tap", "type") or plans.semantic_target(a):
+            return a, None
+        coord = a["op"] == "tap" and "x" in a and "y" in a and not a.get("label")
+        if not coord and not a.get("label"):
+            return a, None
+        if os.getenv("KESTREL_AUTO_AX", "1") == "0":
+            return a, "ocr:disabled"
+        if set(a) - (COORD_ROUTE_KEYS if coord else AUTO_ROUTE_KEYS):
+            return a, "ocr:args"
+        label = a.get("label")
+        if label and (needs_review(label) or sensitive_field(label)):
+            return a, "ocr:review_label"
+        if coord:
+            point = (a["x"], a["y"])
+            # Coordinates were chosen on a frame. Only route when that frame is the latest one,
+            # and keep the OCR path's refusal to tap near review text.
+            if self.previous is None or (a.get("frame") and a["frame"] != self.token):
+                return a, "ocr:stale_frame"
+            if any(needs_review(l.text) for l in overlapping_lines(self.previous, point, pad=8)):
+                return a, "ocr:review_label"
+        b = self.device
+        if getattr(b.video, "still", False) is True:
+            return a, "ocr:still_capture"
+        if getattr(getattr(b, "info", None), "rsd", None) is None:
+            return a, "ocr:no_ax"
+        bundle = self.last_launch or (self.world.snapshot.app.get("bundle_id") if self.world.snapshot else None)
+        if bundle and bundle in self._auto_ax_off:
+            return a, "ocr:app_without_ax"
+        geom = self.geometry
+        snap, ax_error = self.refs.latest, None
+        if snap is None or snap.input_generation != self._input_generation:
+            screen = await asyncio.to_thread(b.video.screen)
+            snap, ax_error = await self._build_structured_snapshot(screen, view="elements")
+        if "ax" not in snap.sources_used or not any(c.source in ("ax", "fused") for c in snap.controls):
+            if ax_error:
+                # A failed read says nothing about the app. Try again on the next step.
+                return a, "ocr:ax_unavailable"
+            self._auto_ax_off.update(x for x in (snap.app.get("bundle_id"), bundle) if x)
+            return a, "ocr:no_ax_controls"
+        if coord:
+            ctrl = _control_at(snap, point)
+            if ctrl is None:
+                return a, "ocr:no_control_at_point"
+            if ctrl.disagreement:
+                return a, "ocr:source_disagreement"
+            if ctrl.label and (needs_review(ctrl.label) or sensitive_field(ctrl.label)):
+                return a, "ocr:review_label"
+            routed = {k: v for k, v in a.items() if k not in ("x", "y", "frame")}
+            # Tap the agent's exact point. A row's center can do something different from its checkbox.
+            routed.update(ref=ctrl.ref, _auto_routed=True, _tap_point=point, _frame_guard=True)
+            return routed, "ax"
+        res = resolve_semantic_target(
+            SemanticQuery(exact_label=label, region=parse_region(a.get("region"), geometry=geom)),
+            snap,
+            registry=self.refs,
+            geometry=geom,
+        )
+        if isinstance(res, SemanticMiss):
+            return a, f"ocr:{res.reason}"
+        ctrl = res.control
+        if ctrl.source not in ("ax", "fused"):
+            return a, "ocr:vision_only"
+        if a["op"] == "type" and ctrl.value and not ctrl.value_matches_placeholder:
+            # The OCR path types at the cursor. The semantic path refuses to replace text.
+            return a, "ocr:field_has_value"
+        routed = {k: v for k, v in a.items() if k not in ("label", "frame", "_menu_label", "_anticipated")}
+        routed.update(ref=ctrl.ref, _auto_routed=True)
+        return routed, "ax"
 
     async def snapshot(self, screen, start, timing=None, *, frame_id=None):
         t = time.monotonic()
@@ -1222,7 +1364,10 @@ class Session:
         return data
 
     async def run(self, a):
+        self._route_note = None
         data = await self._run_op(a)
+        if self._route_note and isinstance(data, dict):
+            data["routed"] = self._route_note
         # A pending uncertain touch blocks new input until a fresh observation. An explicit observe
         # that returned a screen is that observation, so the agent can replan from it.
         if a.get("op") == "observe" and not data.get("error") and data.get("frame"):
@@ -1494,6 +1639,12 @@ class Session:
             snap_data = await self.snapshot(final_vis, start)
             return {**snap_data, **goal_res, "frame": snap_data["frame"]}
 
+        if op in ("tap", "type") and not plans.semantic_target(a):
+            try:
+                a, self._route_note = await self._auto_route(a)
+            except (TimeoutError, RuntimeError) as exc:
+                # A failed AX read never blocks the OCR path.
+                self._route_note = f"ocr:{type(exc).__name__}"
         if plans.semantic_target(a):
             if "frame" in a and a["frame"] != self.token:
                 return await self.withheld("stale_frame", start)
@@ -1556,6 +1707,16 @@ class Session:
 
             expect_val = {"absent": a["absent"]} if "absent" in a else a.get("expect")
             typed_expect = TypedCondition.from_dict(expect_val) if isinstance(expect_val, dict) else None
+            # A routed tap on a toggle or an unselected tab checks its own result through AX.
+            implicit = False
+            if a.get("_auto_routed") and op == "tap" and expect_val is None:
+                state = parse_checked_state(ctrl) if ctrl.role in ("switch", "checkbox") else None
+                if state is not None:
+                    expect_val, implicit = {"checked": not state}, True
+                elif ctrl.role == "tab" and ctrl.selected is False:
+                    expect_val, implicit = {"selected": True}, True
+                if implicit:
+                    typed_expect = TypedCondition.from_dict(expect_val)
 
             # Already-satisfied short-circuit for explicit typed control state expectations (e.g. switch already off)
             if (
@@ -1630,6 +1791,10 @@ class Session:
                 return await self.withheld("interruption_blocked", start)
             if a.get("guard") and not workflow.has(current, a["guard"]):
                 return await self.withheld("guard_changed", start)
+            if a.get("_frame_guard") and self.previous is not None:
+                tx, ty = a["_tap_point"]
+                if not guard_for(self.previous, {"op": "tap", "x": tx, "y": ty}, geometry=geom)(current):
+                    return await self.withheld("guard_changed", start)
             if not a.get("_engine_approved") and any(
                 needs_review(line.text) for line in overlapping_lines(current, sem_res.point, pad=8)
             ):
@@ -1657,7 +1822,7 @@ class Session:
                     return await self.withheld("field_review_required", start, args=a)
             self.input_guard.begin_touch("hid")
             self._note_input_dispatched(f"semantic_{op}")
-            pt_x, pt_y = sem_res.point
+            pt_x, pt_y = a.get("_tap_point") or sem_res.point
             t_act = time.monotonic()
             use_fast_hid = fast_mode and hasattr(b, "tap_fast") and hasattr(b, "focus_and_type_fast")
             if op == "tap":
@@ -1684,7 +1849,11 @@ class Session:
                     )
             act_ms = (time.monotonic() - t_act) * 1000.0
             post_view = a.get("view")
-            need_post_ax = bool(expect_val is not None or post_view in ("elements", "combined", "changes_since"))
+            need_post_ax = bool(
+                expect_val is not None
+                or post_view in ("elements", "combined", "changes_since")
+                or (op == "type" and a.get("_auto_routed"))
+            )
             if fast_mode and not need_post_ax and a.get("include_image") is False:
                 self.token = secrets.token_hex(8)
                 data = {
@@ -1712,6 +1881,30 @@ class Session:
                 return data
             # Fast input leaves b.last pointing at a pre-action screen.
             after_vis = await asyncio.to_thread(b.video.screen, time.monotonic_ns())
+            # Plain-text expectations keep the OCR engine's exact-line semantics and wait on the
+            # stream like a label tap does. Routed typing is verified like the OCR type path.
+            text_expect = isinstance(expect_val, str)
+            routed_type = op == "type" and bool(a.get("_auto_routed")) and expect_val is None and plan is not None
+            has_check = expect_val is not None or routed_type
+            wait_s = self._remaining(a.get("wait_ms", 2500) / 1000)
+            text_ok = None
+            if text_expect or routed_type:
+                type_args = {"op": "type", "text": plan.text} if routed_type else None
+
+                def _text_check(screen_now):
+                    if text_expect:
+                        return workflow.expect_seen(screen_now, expect_val, current)
+                    return readback.typed_value(current, screen_now, type_args, (pt_x, pt_y))
+
+                early_ax = False
+                if routed_type and not _text_check(after_vis):
+                    # The AX value is the strongest evidence for typed text. Check it before waiting on OCR.
+                    probe_snap, _ = await self._build_structured_snapshot(after_vis, view="elements")
+                    probe = _same_control(probe_snap, ctrl)
+                    early_ax = probe is not None and probe.value is not None and probe.value == plan.expected_final_value
+                if not early_ax:
+                    after_vis = await self._wait_screen(after_vis, _text_check, wait_s)
+                text_ok = _text_check(after_vis)
             prev_defer = self._defer_image
             if post_view in ("elements", "changes_since") or a.get("include_image") is False:
                 self._defer_image = True
@@ -1724,16 +1917,64 @@ class Session:
                 ax_hint=a.get("ax") if need_post_ax else "off",
                 view=post_view or "elements",
             )
-            ver_res = self.verifier.evaluate(
-                expect_val,
-                self.world,
-                target_control=ctrl if (typed_expect is not None and any(getattr(typed_expect, k) is not None for k in ("checked", "value_equals", "value_contains", "value_empty", "enabled", "selected", "focused"))) else None,
-                before_screen=current,
+            control_check = typed_expect is not None and any(
+                getattr(typed_expect, k) is not None
+                for k in ("checked", "value_equals", "value_contains", "value_empty", "enabled", "selected", "focused")
             )
+
+            def _evaluate():
+                return self.verifier.evaluate(
+                    expect_val,
+                    self.world,
+                    target_control=ctrl if control_check else None,
+                    before_screen=current,
+                )
+
+            if text_expect:
+                ver_res = VerificationResult(
+                    met=bool(text_ok),
+                    outcome="verified" if text_ok else "failed",
+                    channel="ocr",
+                    confidence=0.9 if text_ok else 0.6,
+                    reason=None if text_ok else "expected_text_not_seen",
+                )
+            elif routed_type:
+                same = _same_control(after_snap, ctrl)
+                ax_ok = same is not None and same.value is not None and same.value == plan.expected_final_value
+                ver_res = VerificationResult(
+                    met=bool(text_ok or ax_ok),
+                    outcome="verified" if (text_ok or ax_ok) else "failed",
+                    channel="ax_state" if ax_ok else "ocr",
+                    confidence=0.95 if ax_ok else (0.85 if text_ok else 0.5),
+                    reason=None if (text_ok or ax_ok) else "typed_value_not_confirmed",
+                )
+            else:
+                ver_res = _evaluate()
+                # Typed conditions often need a transition to finish. Re-observe within the budget.
+                deadline_v = time.monotonic() + wait_s
+                while expect_val is not None and not ver_res.met and not ver_res.unverifiable and time.monotonic() < deadline_v:
+                    try:
+                        after_vis = await self._next_screen(time.monotonic_ns(), max(0.1, deadline_v - time.monotonic()))
+                    except TimeoutError:
+                        break
+                    after_snap, ax_fb = await self._build_structured_snapshot(
+                        after_vis,
+                        ax_hint=a.get("ax") if need_post_ax else "off",
+                        view=post_view or "elements",
+                    )
+                    ver_res = _evaluate()
+                if expect_val is not None and ver_res.met and after_vis is not None:
+                    prev_defer = self._defer_image
+                    if post_view in ("elements", "changes_since") or a.get("include_image") is False:
+                        self._defer_image = True
+                    try:
+                        data = await self.snapshot(after_vis, start, timing)
+                    finally:
+                        self._defer_image = prev_defer
             data["executed"] = True
-            data["verified"] = expect_val is not None and ver_res.met
+            data["verified"] = has_check and ver_res.met
             data["unverifiable"] = ver_res.unverifiable
-            data["outcome"] = ver_res.outcome if expect_val is not None else "verified"
+            data["outcome"] = ver_res.outcome if has_check else "verified"
             data["observation_id"] = after_snap.observation_id
             data["resolved"] = {
                 "ref": ctrl.ref,
@@ -1741,7 +1982,7 @@ class Session:
                 "method": sem_res.method,
                 "evidence": list(sem_res.evidence),
             }
-            if expect_val is not None:
+            if has_check:
                 data["verification"] = ver_res.to_dict()
             if post_view in ("elements", "combined", "changes_since"):
                 view_payload = format_snapshot_view(after_snap, view=post_view, previous=active_snap)
@@ -1767,7 +2008,7 @@ class Session:
                 reason=ver_res.reason,
             ).to_dict()
             # Record verified route (or confirmed unverifiable canvas) in RouteMemory
-            if expect_val is not None and (ver_res.met or ver_res.unverifiable):
+            if has_check and (ver_res.met or ver_res.unverifiable):
                 bundle_id = after_snap.app.get("bundle_id") or active_snap.app.get("bundle_id")
                 ax_obs = self.world.observation("ax")
                 self.route_memory.record_outcome(
@@ -1780,10 +2021,16 @@ class Session:
                     latency_ms=snap_ms + reval_ms + act_ms,
                     unverifiable=ver_res.unverifiable,
                 )
-            if expect_val is not None and not ver_res.met and not ver_res.unverifiable:
+            if implicit and not ver_res.met:
+                data["implicit_check"] = "unconfirmed"
+            elif has_check and not ver_res.met and not ver_res.unverifiable:
                 data["error"] = "expectation_missed"
                 data["unmet_condition"] = ver_res.reason
                 data["recoverable"] = True
+                if routed_type:
+                    diagnosis = readback.diagnose(current, after_vis, {"op": "type", "text": plan.text}, (pt_x, pt_y))
+                    data["readback"] = diagnosis
+                    data["recovery"] = readback.RECOVERY[diagnosis["status"]]
             return data
 
         # Direct low-latency coordinate tap fast-path (e.g. keypad digits) when include_image is False
@@ -2447,6 +2694,8 @@ class Session:
                             "samples",
                             "evidence",
                             "no_visible_change",
+                            "routed",
+                            "implicit_check",
                         )
                         if k in data
                     },
@@ -2474,6 +2723,10 @@ class Session:
             completed_steps=sum("error" not in r and r.get("verified") is True for r in records),
             total_ms=round((time.monotonic() - started) * 1000),
         )
+        notes = [r["routed"] for r in records if r.get("routed")]
+        if notes:
+            # The last step's own note would otherwise stand for the whole batch.
+            data["routed"] = {"ax": notes.count("ax"), "ocr": len(notes) - notes.count("ax")}
         if "error" in data:
             data["stopped_at"] = index + 1
         data["checkpoint"] = {

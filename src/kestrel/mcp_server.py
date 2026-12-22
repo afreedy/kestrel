@@ -11,6 +11,7 @@ from . import recipes as recipe_store
 from .keyboard_hid import prefer_paste, sensitive_field
 from .approval import ApprovalRequirement, ApprovalError, ApprovalManager, classify_action, strip_untrusted_authorization
 from .consent import ClientApproval, confirm_on_mac, configured_without_prompts
+from . import adoption
 from .config import BUILD, VERSION, build_id
 from .geometry import DEFAULT_GEOMETRY, ScreenGeometry
 from .guidance import START, GUIDE, POLICIES, TIPS
@@ -117,6 +118,9 @@ class MCPServer:
             lambda msg: protocol_print(json.dumps(msg), flush=True)
         ) if client_approval else None
         self.confirm = self.client_approval or confirm
+        self.client_name = None
+        # Only the stdio server records adoption, so tests and embedders never touch the owner's log.
+        self.record_adoption = False
         self.policy = ("client" if client_approval else "none" if confirm is configured_without_prompts
                        else "mac" if confirm is confirm_on_mac else "external")
         self.worker = worker or Worker(on_progress=self._send_progress)
@@ -418,6 +422,8 @@ class MCPServer:
             self.last_frame_id = self.last_session_id = None
             self.approvals.revoke_all("session_closed")
         self._learn(agent_op, planned, data)
+        if self.record_adoption:
+            adoption.record(args, data, client=self.client_name)
         if data.get("closed") and data.get("error"):
             data["recoverable"] = False
             data["recovery"] = "Session closed. Observe again before replanning. Do not replay."
@@ -473,7 +479,7 @@ class MCPServer:
                 }
             )
         # Keep the decision and next action visible even to clients truncating OCR output.
-        first = ("error", "executed", "verified", "uncertain", "frame", "recovery", "detail", "next_after_review")
+        first = ("error", "executed", "verified", "uncertain", "routed", "frame", "recovery", "detail", "next_after_review")
         data = {**{k: data[k] for k in first if k in data}, **data}
         images = data.pop("previews", [])
         if "crop" in data:
@@ -528,6 +534,8 @@ class MCPServer:
         params = msg.get("params") or {}
 
         if method == "initialize":
+            info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            self.client_name = info.get("name") if isinstance(info.get("name"), str) else None
             if self.client_approval:
                 self.client_approval.negotiate(params)
             return {
@@ -569,6 +577,7 @@ class MCPServer:
         }
 
     def serve(self, stdin=None) -> None:
+        self.record_adoption = True
         source = stdin if stdin is not None else sys.stdin
         # Keep reading cancellations while the execution thread waits for the phone.
         incoming = queue.SimpleQueue()

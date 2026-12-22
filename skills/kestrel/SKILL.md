@@ -32,7 +32,8 @@ If the task depends on what is already open, observe once. Keep the same session
 
 ## Choose the shortest reliable path
 
-- For one control's state, such as a selected tab, a switch or a field value, use `op=goal` with a `postcondition`. It skips work already done and verifies the result. For the same toggle across a list, use `op=set_all`.
+- Kestrel routes label taps, label typing and coordinate taps through its accessibility world model when the screen exposes one, and reports `routed` on each result. Prefer a `label` or a `ref` from `observe` with `view:"elements"` to raw `x,y`, which is only for unlabeled icons and canvas apps.
+- For one control's state, such as a selected tab, a switch or a field value, use `op=goal` with a `postcondition`. It skips work already done and verifies the result. For the same toggle across a list, such as checking off reminders, use one `op=set_all` call instead of a series of taps.
 - For text with line breaks, pass `multiline:true` on `type`. It pastes, so it needs clipboard permission.
 - Prefer the app's search to scrolling. Use `{"op":"type","label":"Search","text":"Oslo"}` to focus and type together. Check the full value, `input_method` and `verified`. Use `clipboard:false` for paced ASCII keys when paste is unsuitable. Never retype a partial entry blindly.
 - Tap visible text by `label`. Narrow duplicates with `region` or `near`. For icons, anchor to nearby text with `offset_x` and `offset_y`, or use reviewed portrait coordinates and the latest `frame`. Put the frame on the batch. After the first step use live targets.

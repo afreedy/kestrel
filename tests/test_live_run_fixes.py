@@ -12,6 +12,7 @@ from kestrel.bridge import Bridge
 from kestrel.execution import LiveAXManager, SingleInputDriverGuard, plan_text_entry
 from kestrel.geometry import DEFAULT_GEOMETRY
 from kestrel.guards import PreconditionGuard
+from kestrel import readback
 from kestrel.keyboard_hid import hid_typeable, pasteable
 from kestrel.mcp_server import MCPServer
 from kestrel.screen import Line, Screen
@@ -71,6 +72,55 @@ class MultilineTyping(unittest.TestCase):
         self.assertIn("clipboard_permission_required", text)
         self.assertIn("Nothing was typed", text)
         worker.request.assert_not_called()
+
+
+def _lines_screen(*rows):
+    return Screen(
+        _FakeFrame(),
+        tuple(Line(t, (30, y - 10, 30 + 9 * len(t), y + 10), 0.99) for t, y in rows),
+        geometry=DEFAULT_GEOMETRY,
+    )
+
+
+class MultilineReadback(unittest.TestCase):
+    """Frames modeled on the e5bfe2aa9b78 run: both pastes landed but reported expectation_missed."""
+
+    NOTE = {"op": "type", "focused": True, "x": 32, "y": 140, "text": "Weather Check\nCurrent 28\u00b0C\nHigh 32\u00b0C\nLow 26\u00b0C"}
+    ROWS = {"op": "type", "focused": True, "x": 65, "y": 371, "text": "sunscreen\nadapter\nsnacks"}
+
+    def test_note_taller_than_the_field_band_verifies_with_caret_on_last_line(self):
+        before = _lines_screen(("Weather", 44))
+        after = _lines_screen(
+            ("Weather", 44), ("Weather Check", 134), ("Current 28\u00b0C", 160),
+            ("High 32\u00b0C", 186), ("Low 26\u00b0Q", 212),
+        )
+        self.assertTrue(readback.typed_value(before, after, self.NOTE, (32, 140)))
+
+    def test_rows_split_and_resorted_by_the_app_still_verify(self):
+        before = _lines_screen(("passport", 283), ("charger", 327), ("earbuds", 371))
+        after = _lines_screen(
+            ("sunscreen", 239), ("passport", 283), ("charger", 327), ("earbuds", 371),
+            ("adapter", 415), ("snacks", 459),
+        )
+        self.assertTrue(readback.typed_value(before, after, self.ROWS, (65, 371)))
+
+    def test_lines_already_on_screen_never_count_as_landed(self):
+        same = _lines_screen(("sunscreen", 239), ("adapter", 415), ("snacks", 459))
+        self.assertFalse(readback.typed_value(same, same, self.ROWS, (65, 371)))
+        self.assertEqual(readback.diagnose(same, same, self.ROWS, (65, 371))["status"], "absent")
+
+    def test_partial_lines_warn_against_retyping(self):
+        before = _lines_screen()
+        after = _lines_screen(("sunscreen", 239))
+        self.assertFalse(readback.typed_value(before, after, self.ROWS, (65, 371)))
+        status = readback.diagnose(before, after, self.ROWS, (65, 371))["status"]
+        self.assertEqual(status, "lines_partial")
+        self.assertIn("do not retype", readback.RECOVERY[status])
+
+    def test_caret_tolerance_needs_every_other_line(self):
+        before = _lines_screen()
+        after = _lines_screen(("Weather Check", 134), ("Low 26\u00b0Q", 212))
+        self.assertFalse(readback.typed_value(before, after, self.NOTE, (32, 140)))
 
 
 class PlaceholderFusion(unittest.TestCase):

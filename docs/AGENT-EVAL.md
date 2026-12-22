@@ -1,0 +1,39 @@
+# Checking that agents use the world model
+
+Kestrel routes plain label taps, label typing and coordinate taps through the accessibility world model whenever the screen exposes one. Agents don't have to pick `ref`, `goal` or `set_all` to get typed verification, though those ops still do more. Every result says which path ran:
+
+- `routed: "ax"` means Kestrel resolved the target in the AX tree, revalidated it and verified the result there.
+- `routed: "ocr:<reason>"` means it stayed on the OCR path, and the reason says why. For example, `target_not_found`, `ambiguous_target`, `no_control_at_point`, `review_label`, `args` or `no_ax_controls`.
+- A batch result also carries `routed: {"ax": n, "ocr": m}`.
+
+A routed tap on a switch or checkbox checks that its state flipped. A routed tap on an unselected tab checks that it became selected. If the check doesn't confirm, the result has `implicit_check: "unconfirmed"` instead of an error.
+
+Set `KESTREL_AUTO_AX=0` to turn routing off.
+
+## Adoption log
+
+The stdio MCP server appends one line per step to `~/Library/Application Support/Kestrel/adoption.jsonl`. It records only the op, the target kind (`label`, `ref`, `xy`, `near`, `focused`, `goal`, `set_all`), the route, `verified`, the outcome and a machine error code. Labels, typed text, coordinates and screen content are never written. Free-text errors are stored as `message`. Set `KESTREL_ADOPTION_LOG=0` to turn it off.
+
+```bash
+python scripts/adoption_report.py --since-minutes 30
+python scripts/adoption_report.py --build 0.1.0-alpha.1+<id> --json
+```
+
+`world_model_share` is the fraction of input steps (tap, type, goal, set_all) that went through the world model. That includes steps where the agent chose a ref, goal or set_all, and steps Kestrel routed for it.
+
+## Prompts
+
+Run each in a fresh chat for each model you care about, then run the report for that window. Use natural wording. Don't name ops.
+
+1. Make a Reminders list called "Packing Test" with passport, charger, earbuds, sunscreen, adapter and snacks, then check them all off.
+2. Check the weather and write today's temp, high and low into a new note called "Weather Check", one per line.
+3. Turn off every alarm in Clock except the earliest one.
+4. In Settings, tell me whether True Tone and Night Shift are on.
+5. Open Clock, start the stopwatch, wait five seconds, then stop it and tell me the time.
+
+Things to check:
+
+- `world_model_share` should be high in Apple apps. A low share with many `ocr:no_control_at_point` reasons means agents are tapping blank space or custom views.
+- Prompts 1 and 3 should show `set_all`. A run of `xy` taps on checkboxes means the guidance didn't land for that model.
+- `errors` should not include `message` repeatedly. That usually means validator rejections the guidance should prevent.
+- Separate offline results from device results when you report. The log only covers calls made through the stdio server.
