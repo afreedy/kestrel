@@ -28,9 +28,11 @@ class ClipboardConsent(unittest.TestCase):
                              dict(op="type", label="Quantity", text="12"))
         self.assertNotIn("error", result)
         self.confirm.assert_called_once()
-        self.assertIn("mount batur", self.confirm.call_args.args[0].content)
+        # Single-line ASCII stays on HID (never triggers iOS clipboard paste popup); only non-ASCII requests consent.
+        self.assertNotIn("mount batur", self.confirm.call_args.args[0].content)
+        self.assertIn("東京", self.confirm.call_args.args[0].content)
         steps = self.worker.request.call_args.args[0]["steps"]
-        self.assertEqual([s.get("clipboard", False) for s in steps], [True, True, False])
+        self.assertEqual([s.get("clipboard", False) for s in steps], [False, True, False])
 
     def test_denial_blocks_entire_batch_even_with_flag(self):
         self.confirm.return_value = False

@@ -102,7 +102,7 @@ class FastPathPolicy:
         if ax_hint == "dump":
             return FastPathDecision(True, "subscribed_dump", "caller_requested_dump")
         if view in ("elements", "combined", "changes_since"):
-            return FastPathDecision(True, "explicit_snapshot", f"structured_view:{view}")
+            return FastPathDecision(True, "subscribed_dump", f"structured_view:{view}")
         if op == "swipe":
             self.consecutive_swipes += 1
             return FastPathDecision(False, "skip", "scroll_uses_fast_vision")
@@ -435,7 +435,7 @@ def plan_text_entry(
 
     has_non_ascii = any(ord(ch) > 127 for ch in text)
     has_newline = "\n" in text
-    use_paste = bool(clipboard_authorized and (has_non_ascii or has_newline or len(text) > 40))
+    use_paste = bool(clipboard_authorized)
     if has_non_ascii and not clipboard_authorized:
         warnings.append("unicode_requires_clipboard_consent")
 
@@ -879,10 +879,11 @@ class ActionReceipt:
 class IsolatedAXReader:
     """Isolates hung/slow AX reads without affecting Stop, Mirror, or HID input (Item 28)."""
 
-    def __init__(self, *, read_timeout_s: float = 3.5, max_consecutive_failures: int = 2):
+    def __init__(self, *, read_timeout_s: float = 4.0, max_consecutive_failures: int = 2):
         self.read_timeout_s = read_timeout_s
         self.max_consecutive_failures = max_consecutive_failures
         self._client: RemoteAXClient | None = None
+        self._dump_consumed: bool = False
         self.consecutive_failures = 0
         self.retired_channels = 0
         self.fallback_count = 0
@@ -894,25 +895,35 @@ class IsolatedAXReader:
         *,
         transport: str = "unknown",
         geometry: ScreenGeometry = DEFAULT_GEOMETRY,
-        mode: Literal["snapshot", "dump"] = "snapshot",
+        mode: Literal["snapshot", "dump"] = "dump",
         timeout_s: float | None = None,
     ) -> tuple[AXTreeSnapshot | None, str | None]:
-        """Bounded AX read; retires hung channel and returns `(None, error_code)` for Vision fallback."""
+        """Bounded AX read on one persistent connection; retires only on real errors."""
         budget = timeout_s if timeout_s is not None else self.read_timeout_s
         try:
-            if self._client is None or not self._client.connected:
+            fresh_conn = self._client is None or not self._client.connected
+            if fresh_conn:
                 self._client = RemoteAXClient(rsd, transport=transport)
                 await asyncio.wait_for(self._client.connect(timeout=min(budget, 3.0)), budget)
+                self._dump_consumed = False
             if mode == "dump":
+                retrigger = self._dump_consumed and not fresh_conn
                 tree = await asyncio.wait_for(
-                    self._client.capture_subscribed_dump(geometry=geometry, timeout=budget, wait_additional_s=0.35),
-                    budget + 0.6,
+                    self._client.capture_subscribed_dump(
+                        geometry=geometry,
+                        timeout=budget,
+                        wait_additional_s=0.05,
+                        retrigger=retrigger,
+                    ),
+                    budget + 0.35,
                 )
+                self._dump_consumed = True
             else:
                 tree = await asyncio.wait_for(
                     self._client.capture_explicit_snapshot(geometry=geometry, timeout=budget),
                     budget + 0.25,
                 )
+                self._dump_consumed = True
             self.consecutive_failures = 0
             self.last_error = None
             return tree, None
@@ -981,12 +992,13 @@ class IsolatedAXReader:
     async def retire(self) -> None:
         if self._client is not None:
             client, self._client = self._client, None
+            self._dump_consumed = False
             self.retired_channels += 1
             try:
-                await asyncio.wait_for(client.close(fast=True), 0.5)
+                await asyncio.wait_for(client.close(fast=True), 0.75)
             except TypeError:
                 try:
-                    await asyncio.wait_for(client.close(), 0.5)
+                    await asyncio.wait_for(client.close(), 0.75)
                 except Exception:
                     pass
             except Exception:
@@ -1164,24 +1176,30 @@ class LiveAXManager:
         *,
         transport: str = "unknown",
         geometry: ScreenGeometry = DEFAULT_GEOMETRY,
-        mode: Literal["snapshot", "dump"] = "snapshot",
+        mode: Literal["snapshot", "dump"] = "dump",
         timeout_s: float | None = None,
         after_ns: int | None = None,
     ) -> tuple[AXTreeSnapshot | None, str | None]:
-        """Return a fresh live-subscribed AX tree if current, else fall back to bounded polling."""
+        """Return a fresh subscribed AX tree if current, else retrigger on one persistent reader."""
         # Let the subscription connect before opening a competing AX channel.
         # Concurrent requests can delay the initial dump past both timeouts.
         if self._world is None:
             await asyncio.sleep(0)
-        raw_budget = timeout_s if timeout_s is not None else getattr(self.reader, "read_timeout_s", 3.5)
-        total_budget = float(raw_budget) if isinstance(raw_budget, (int, float)) else 3.5
+        raw_budget = timeout_s if timeout_s is not None else getattr(self.reader, "read_timeout_s", 4.0)
+        total_budget = float(raw_budget) if isinstance(raw_budget, (int, float)) else 4.0
         deadline = time.monotonic() + max(0.5, total_budget)
 
         refusal = self._cache_refusal(world)
-        if (refusal and self._world is world and not self._tree_ready.is_set()
-                and (self.subscription_active or not self.subscription_failures)):
-            base_grace = 1.2 if not self.notification_count else 0.35
-            grace = min(base_grace, max(0.1, (deadline - time.monotonic()) * 0.45))
+        # Wait for the initial subscription push on session start; after input, iOS emits
+        # incremental notifications rather than full tree dumps, so poll immediately instead of stalling.
+        if (
+            refusal
+            and self._world is world
+            and not self._tree_ready.is_set()
+            and (self.subscription_active or not self.subscription_failures)
+            and self.notification_count == 0
+        ):
+            grace = min(1.2, max(0.1, (deadline - time.monotonic()) * 0.4))
             try:
                 await asyncio.wait_for(self._tree_ready.wait(), grace)
             except TimeoutError:
@@ -1203,16 +1221,12 @@ class LiveAXManager:
         if mode == "snapshot" and bundle_hint and bundle_hint in self._prefer_dump_bundles:
             mode = "dump"
 
-        if mode == "dump":
-            # A channel used for a previous poll may have consumed its initial
-            # visible-controls dump. Reconnect to request a new one.
-            await self.reader.retire()
         self.polled += 1
         self.last_decision = f"poll:{refusal}"
         first_budget = (
             min(2.2, max(0.8, deadline - time.monotonic()))
             if mode == "snapshot"
-            else max(1.0, deadline - time.monotonic())
+            else max(1.5, deadline - time.monotonic())
         )
         tree, err = await self.reader.read_snapshot(
             rsd,
@@ -1233,13 +1247,11 @@ class LiveAXManager:
                 self.served_from_subscription += 1
                 self.last_decision = f"subscription_after:{reason}"
                 return world.latest_ax, None
-            # Start a fresh dump channel. A reused poll channel may have already
-            # consumed the initial dump while waiting for its explicit response.
             if empty:
                 await self.reader.retire()
             self.last_decision = f"dump_after:{reason}"
             self.polled += 1
-            rem_budget = max(1.2, deadline - time.monotonic())
+            rem_budget = max(1.5, deadline - time.monotonic())
             tree, err = await self.reader.read_snapshot(
                 rsd,
                 transport=transport,
@@ -1248,18 +1260,15 @@ class LiveAXManager:
                 timeout_s=rem_budget if timeout_s is None else min(timeout_s, rem_budget),
             )
             mode = "dump"
-            if tree is not None and tree.apps:
+            if tree is not None and tree.apps and tree.apps[0].bundle_id:
                 self._prefer_dump_bundles.add(tree.apps[0].bundle_id)
             if err == "timed_out" and self._cache_refusal(world) is None:
                 self.served_from_subscription += 1
                 self.last_decision = f"subscription_after:{reason}"
                 return world.latest_ax, None
         elif mode == "snapshot" and tree is not None and tree.truncated and tree_bundle:
-            # Explicit snapshot was truncated on this app; prefer subscribed dump on later polls.
             self._prefer_dump_bundles.add(tree_bundle)
         if tree is None and err == "timed_out" and self.subscription_active:
-            # Never drop to ocr:ax_unavailable when a valid subscribed tree for this input
-            # generation is already held (iOS won't re-push an unchanged screen).
             latest = world.latest_ax
             ax_obs = world.observation("ax")
             if (

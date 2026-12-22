@@ -58,7 +58,8 @@ class TestExecutionPhase1B(unittest.TestCase):
         fp = FastPathPolicy(idle_pause_s=10.0)
         self.assertEqual(fp.decide(op="swipe").mode, "skip")
         self.assertEqual(fp.decide(op="tap", bundle_id="com.apple.calculator").mode, "skip")
-        self.assertEqual(fp.decide(op="observe", view="elements").mode, "explicit_snapshot")
+        self.assertEqual(fp.decide(op="observe", view="elements").mode, "subscribed_dump")
+        self.assertEqual(fp.decide(op="observe", view="elements", ax_hint="snapshot").mode, "explicit_snapshot")
         self.assertEqual(fp.decide(op="tap", has_semantic_target=True).mode, "hit_test")
 
         cache = RevalidationCache()

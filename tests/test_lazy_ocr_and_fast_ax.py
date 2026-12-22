@@ -562,21 +562,143 @@ class FastAXOptimizations(unittest.IsolatedAsyncioTestCase):
         ancient_ns = time.monotonic_ns() - int(25_000 * 1e6)
         ancient_tree = replace(tree, arrived_ns=ancient_ns)
         wm.ingest_ax(ancient_tree, mode="live_subscription", rebuild_snapshot=True)
-        got2, err2 = await mgr.get_fresh_tree(Mock(), wm)
+        got2, err2 = await mgr.get_fresh_tree(Mock(), wm, mode="snapshot")
         self.assertIs(got2, ancient_tree)
         self.assertIsNone(err2)
         self.assertEqual(mgr.last_decision, "subscription_stale_fallback")
 
-        # Adaptive dump preference: after snapshot timed_out on Telegram, next poll skips snapshot and goes straight to dump.
+        # Adaptive dump preference: after explicit snapshot timed_out, next snapshot call jumps straight to dump.
         self.assertIn("ph.telegra.Telegraph", mgr._prefer_dump_bundles)
         reader.read_snapshot.reset_mock()
         reader.read_snapshot.return_value = (tree, None)
         mgr._sub_client = Mock(subscription_active=False, notification_count=0)
-        got3, err3 = await mgr.get_fresh_tree(Mock(), wm)
+        got3, err3 = await mgr.get_fresh_tree(Mock(), wm, mode="snapshot")
         self.assertIs(got3, tree)
         self.assertIsNone(err3)
         self.assertEqual(reader.read_snapshot.await_count, 1)
         self.assertEqual(reader.read_snapshot.await_args.kwargs["mode"], "dump")
+
+    async def test_long_ascii_never_triggers_clipboard_paste(self):
+        from kestrel.execution import plan_text_entry
+        from kestrel.keyboard_hid import prefer_paste
+        from kestrel.mcp_server import MCPServer
+
+        msg = "you're neglecting me by not coming to see me"
+        self.assertFalse(prefer_paste(msg))
+        self.assertFalse(plan_text_entry(text=msg, clipboard_authorized=False).use_paste)
+
+        worker = Mock()
+        worker.request.return_value = {"frame": "f", "executed": True}
+        confirm = Mock(return_value=True)
+        server = MCPServer(worker, confirm=confirm)
+        server.interrupts.create_marker("1")
+        self.addCleanup(server.interrupts.finish_marker, "1")
+        server.handle_call({"_batch_id": 1, "arguments": {"op": "type", "label": "Message", "text": msg}})
+        confirm.assert_not_called()
+        self.assertFalse(worker.request.call_args.args[0].get("clipboard", False))
+
+    async def test_persistent_ax_reader_retriggers_dump_without_reconnecting_and_closes_cleanly(self):
+        from kestrel.execution import IsolatedAXReader
+
+        reader = IsolatedAXReader()
+        fake_client = Mock(connected=True)
+        fake_client.connect = AsyncMock(return_value=26)
+        tree = AXTreeSnapshot(
+            mode="subscribed_initial",
+            generation=1,
+            input_generation=0,
+            requested_ns=1,
+            arrived_ns=time.monotonic_ns(),
+            latency_ms=10.0,
+            apps=(AXAppInfo(pid=1, bundle_id=None),),
+            root_keys=("1:n0",),
+            nodes=(_node("n1", "button", "Chat", (20, 200, 120, 40)),),
+        )
+        fake_client.capture_subscribed_dump = AsyncMock(return_value=tree)
+        fake_client.close = AsyncMock()
+
+        with patch("kestrel.execution.RemoteAXClient", return_value=fake_client):
+            t1, e1 = await reader.read_snapshot(Mock(), mode="dump")
+            t2, e2 = await reader.read_snapshot(Mock(), mode="dump")
+            t3, e3 = await reader.read_snapshot(Mock(), mode="dump")
+        self.assertIs(t1, tree)
+        self.assertIs(t2, tree)
+        self.assertIs(t3, tree)
+        self.assertIsNone(e1)
+        self.assertIsNone(e2)
+        self.assertIsNone(e3)
+        # Connected once, never retired, retriggered on subsequent dumps!
+        fake_client.connect.assert_awaited_once()
+        self.assertEqual(reader.retired_channels, 0)
+        retriggers = [c.kwargs["retrigger"] for c in fake_client.capture_subscribed_dump.await_args_list]
+        self.assertEqual(retriggers, [False, True, True])
+
+        # Verify RemoteAXClient.close(fast=True) still invokes clientNeedsAccessibility: False.
+        raw_client = RemoteAXClient(Mock())
+        raw_client._subscribed = True
+        ctrl_chan = Mock(invoke=AsyncMock())
+        raw_client._dtx = Mock(_ctrl_channel=ctrl_chan, aclose=AsyncMock())
+        raw_client._conn = Mock(close=AsyncMock())
+        await raw_client.close(fast=True)
+        ctrl_chan.invoke.assert_awaited_once_with("clientNeedsAccessibility:", False)
+        self.assertEqual(raw_client.cleanup["subscriptionStop"], "acknowledged")
+
+    def test_translucent_navbar_sticker_passes_and_chat_switch_fails_closed(self):
+        img1 = _make_chat_image()
+        # Small animated sticker patch (~1.5% of header pixels) behind translucent navbar -> still stable.
+        img_sticker = _make_chat_image()
+        ImageDraw.Draw(img_sticker).rectangle((10, 100, 35, 122), fill=(40, 200, 120))
+        # Large chat-switch / overlay banner (>25% of header pixels) -> fails closed.
+        img_switched = _make_chat_image(banner=True)
+
+        s1 = Screen(_pixel_frame(img1), (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
+        s_sticker = Screen(_pixel_frame(img_sticker), (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
+        s_switched = Screen(_pixel_frame(img_switched), (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False)
+        args = {"context_box": [0, 50, 440, 136], "guard": "Alex"}
+        self.assertTrue(readback.header_pixels_stable(s1, s_sticker, args))
+        self.assertFalse(readback.header_pixels_stable(s1, s_switched, args))
+        # Comma-separated iOS AX header label matches cleanly.
+        self.assertTrue(readback._ax_header_matches_name("Alex, last seen recently", "Alex", is_header=True))
+
+    async def test_live_video_laggy_preview_does_not_double_type(self):
+        video = Video(geometry=DEFAULT_GEOMETRY, lazy_ocr=True)
+        img = _make_chat_image()
+        f1 = _pixel_frame(img, arrived_ns=time.monotonic_ns())
+        video.publish(f1)
+        empty = Screen(f1, (Line("Message", (84, 896, 200, 926), 0.99),), 10.0, geometry=DEFAULT_GEOMETRY, ocr_ran=True)
+        typed_text = "you're on time today"
+        landed = Screen(
+            _pixel_frame(img, arrived_ns=f1.arrived_ns + 500_000_000),
+            (Line(typed_text, (84, 896, 260, 926), 0.99),),
+            10.0,
+            geometry=DEFAULT_GEOMETRY,
+            ocr_ran=True,
+        )
+
+        b = AsyncMock()
+        b.keyboard = 17
+        b.video = video
+        b.info = Mock(rsd=None)
+        calls = []
+
+        async def focus(at, text, *, ready, focus_delay=0.02, guard_timeout=None, paste=False):
+            at(empty)
+            calls.append(text)
+            # Simulate laggy Mirror frame right after HID completes.
+            b.last = empty
+            return Result(1, 2, 3, 1)
+
+        b.focus_and_type = AsyncMock(side_effect=focus)
+        sess = Session(b)
+        sess.previous = empty
+        sess._next_screen = AsyncMock(return_value=landed)
+        with patch("kestrel.session.unlocked", new=AsyncMock()), \
+             patch("kestrel.session.preview", new=AsyncMock(side_effect=lambda *_a, **_k: b.last)), \
+             patch("kestrel.session.asyncio.sleep", new=AsyncMock()):
+            res = await sess.run({"op": "type", "label": "Message", "text": typed_text})
+        self.assertEqual(calls, [typed_text])
+        self.assertTrue(res["verified"])
+        self.assertNotIn("refocused", res)
 
 
 if __name__ == "__main__":

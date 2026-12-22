@@ -183,7 +183,12 @@ def header_anchor(screen, a):
 
 
 def header_pixels_stable(previous, current, a):
-    """Pure pixel stability check on the header region (no OCR required)."""
+    """Pure pixel stability check on the header region (no OCR required).
+
+    Allows up to 4% of pixels to shift (matching the Send button tolerance) so translucent
+    iOS navbars over animated stickers or scrolling chats do not false-fail while chat
+    switches and overlay alerts still fail closed.
+    """
     box = a.get("context_box")
     if not box or not previous or not current:
         return False
@@ -194,7 +199,8 @@ def header_pixels_stable(previous, current, a):
     region = (0, geom.status_bar_height, geom.width, max(box[3], geom.height // 7))
     old, new = (s.image.crop(region).convert("RGB") for s in (previous, current))
     diff = ImageChops.difference(old, new)
-    return all(sum(channel.histogram()[48:]) <= 8 for channel in diff.split())
+    limit = max(8, int(old.width * old.height * 0.04))
+    return all(sum(channel.histogram()[48:]) <= limit for channel in diff.split())
 
 
 def stable_header(previous, current, a):
@@ -347,15 +353,7 @@ def ax_header_anchor(snapshot, a, *, geometry=None):
             continue
         if is_header and cy < geom.status_bar_height:
             continue
-        raw = ctrl.label.strip()
-        first_line = raw.splitlines()[0].strip() if raw else ""
-        candidates = {raw, first_line}
-        if is_header:
-            for cand in list(candidates):
-                for suffix in (" x", " *", " ›", " >"):
-                    if cand.endswith(suffix):
-                        candidates.add(cand[:-len(suffix)].strip())
-        if name in candidates:
+        if _ax_header_matches_name(ctrl.label, name, is_header=is_header):
             hits.append(ctrl)
     if len(hits) == 1:
         return hits[0]
@@ -376,6 +374,8 @@ def _ax_header_matches_name(label: str | None, guard: str, *, is_header: bool) -
     raw = label.strip()
     first_line = raw.splitlines()[0].strip() if raw else ""
     candidates = {raw, first_line}
+    if "," in first_line:
+        candidates.add(first_line.split(",", 1)[0].strip())
     if is_header:
         for cand in list(candidates):
             for suffix in (" x", " *", " ›", " >"):
@@ -410,25 +410,25 @@ def protected_target_ax(previous, current, a, snapshot, *, fresh_field=None, fre
 
     anchor = ax_header_anchor(snapshot, a, geometry=geom)
     is_header = header_scope(previous, a)
-    if is_header and not header_pixels_stable(previous, current, a):
-        # Allow a live AX-revalidated header anchor when only a subtitle (e.g. "typing...") animated.
-        header_revalidated = (
-            anchor is not None
-            and fresh_header is not None
-            and fresh_header.visible is not False
-            and fresh_header.enabled is not False
-            and not fresh_header.secure
-            and _ax_header_matches_name(fresh_header.label, (a.get("guard") or "").strip(), is_header=True)
-        )
-        if not header_revalidated:
-            return Miss("context_unverified")
-
     if anchor is not None:
         if overlaps(anchor.visible_bounds, box) or overlaps(anchor.visible_bounds, button):
             return Miss("context_unverified")
+        if is_header and not header_pixels_stable(previous, current, a):
+            # Allow a live AX-revalidated header anchor when only a subtitle (e.g. "typing...") animated.
+            header_revalidated = (
+                fresh_header is not None
+                and fresh_header.visible is not False
+                and fresh_header.enabled is not False
+                and not fresh_header.secure
+                and _ax_header_matches_name(fresh_header.label, (a.get("guard") or "").strip(), is_header=True)
+            )
+            if not header_revalidated:
+                return Miss("context_unverified")
     else:
         # Allow OCR header anchor only if OCR already ran on both frames; otherwise signal fallback.
         if getattr(previous, "ocr_ran", True) and getattr(current, "ocr_ran", True):
+            if is_header and not header_pixels_stable(previous, current, a):
+                return Miss("context_unverified")
             ocr_a0 = header_anchor(previous, a)
             ocr_a1 = header_anchor(current, a)
             if (

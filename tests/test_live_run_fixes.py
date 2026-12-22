@@ -217,7 +217,8 @@ class LiveAXCache(unittest.IsolatedAsyncioTestCase):
         wm.ingest_ax(old, mode="live_subscription")
         got, _ = await mgr.get_fresh_tree(Mock(), wm, mode="dump", after_ns=old.arrived_ns)
         self.assertIs(got, fresh)
-        reader.retire.assert_awaited_once()
+        # Persistent dump reader retriggers on the existing connection instead of retiring DTX.
+        reader.retire.assert_not_awaited()
         wm.ingest_ax(fresh, mode="live_subscription")
         got, _ = await mgr.get_fresh_tree(Mock(), wm, mode="dump", after_ns=old.arrived_ns)
         self.assertIs(got, fresh)
@@ -245,7 +246,7 @@ class LiveAXCache(unittest.IsolatedAsyncioTestCase):
             mgr, reader = self._manager(None)
             reader.retire = AsyncMock()
             reader.read_snapshot.side_effect = [first, (tree, None)]
-            self.assertEqual(await mgr.get_fresh_tree(Mock(), WorldModel()), (tree, None))
+            self.assertEqual(await mgr.get_fresh_tree(Mock(), WorldModel(), mode="snapshot"), (tree, None))
             self.assertEqual([c.kwargs["mode"] for c in reader.read_snapshot.await_args_list], ["snapshot", "dump"])
         mgr, reader = self._manager(None)
         reader.read_snapshot.return_value = (None, "refused")

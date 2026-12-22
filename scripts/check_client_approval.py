@@ -40,7 +40,7 @@ def main():
         assert help_data["guide"] == tools[0]["description"]
         assert "Show this iPhone when on Wi-Fi" in help_data["tips"]["wifi"]
         send(id=3, method="tools/call", params={"name": "kestrel", "arguments": {
-            "op": "type", "label": "City", "text": "Oslo"}})
+            "op": "type", "label": "City", "text": "Oslo", "clipboard": True}})
         request = read()
         assert request["method"] == "elicitation/create"
         assert "Oslo" in request["params"]["message"]

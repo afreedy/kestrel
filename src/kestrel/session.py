@@ -809,7 +809,7 @@ class Session:
         self.world.set_expected_bundle(self.last_launch)
         ax_tree = None
         if rsd is not None and ax_hint != "off" and not skip_ax_by_route:
-            mode = "dump" if ax_hint == "dump" else "snapshot"
+            mode = "snapshot" if ax_hint == "snapshot" else "dump"
             ax_tree, _ = await self.live_ax.get_fresh_tree(
                 rsd,
                 self.world,
@@ -1905,11 +1905,11 @@ class Session:
             t_obs = time.monotonic()
             if ax_hint == "only" and rsd is not None:
                 ax_tree, ax_fallback = await self.live_ax.get_fresh_tree(
-                    rsd, self.world, transport="unknown", geometry=geom, mode="snapshot"
+                    rsd, self.world, transport="unknown", geometry=geom, mode="dump"
                 )
                 screen = None if ax_tree is not None else await asyncio.to_thread(b.video.screen)
             elif rsd is not None and ax_hint != "off":
-                mode = "dump" if ax_hint == "dump" else "snapshot"
+                mode = "snapshot" if ax_hint == "snapshot" else "dump"
                 ax_task = self.live_ax.get_fresh_tree(
                     rsd, self.world, transport="unknown", geometry=geom, mode=mode
                 )
@@ -2864,18 +2864,36 @@ class Session:
                         and hid_typeable(a["text"])
                         and readback.untouched(prev_screen, b.last, match.point)
                     ):
-                        deadline = None
-                        locate, locate_state = self._make_locator(target, prev_screen, in_batch=in_batch)
-                        timing = await b.focus_and_type(
-                            locate,
-                            a["text"],
-                            ready=ready,
-                            focus_delay=_REFOCUS_DELAY_S,
-                            guard_timeout=self._remaining(g_wait),
-                        )
-                        refocused = True
-                        if paste:
-                            input_method = "paste_then_hid"
+                        # On a live video stream, wait briefly for one genuinely fresher frame so
+                        # preview lag never triggers a duplicate keystroke replay.
+                        should_refocus = True
+                        if isinstance(b.video, Video):
+                            await asyncio.sleep(0.35)
+                            try:
+                                settled = await self._next_screen(time.monotonic_ns(), 1.0)
+                                b.last = settled
+                                if (
+                                    confirmed(settled)
+                                    or readback.diagnose(prev_screen, settled, a, match.point)["status"] != "absent"
+                                    or not readback.untouched(prev_screen, settled, match.point)
+                                ):
+                                    should_refocus = False
+                            except TimeoutError:
+                                should_refocus = False
+                        if should_refocus:
+                            deadline = None
+                            locate, locate_state = self._make_locator(target, prev_screen, in_batch=in_batch)
+                            timing = await b.focus_and_type(
+                                locate,
+                                a["text"],
+                                ready=ready,
+                                focus_delay=_REFOCUS_DELAY_S,
+                                paste=False,
+                                guard_timeout=self._remaining(g_wait),
+                            )
+                            refocused = True
+                            if paste:
+                                input_method = "paste_then_hid"
             elif op == "observe":
                 timeout = self._remaining(a.get("wait_ms", 5000) / 1000 + 0.5)
                 if observe_since and not checking:

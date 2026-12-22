@@ -124,10 +124,13 @@ class PromptFree(unittest.TestCase):
         self.worker.request.assert_called_once()
 
     def test_clipboard_and_sensitive_input(self):
+        # Single-line ASCII stays on HID; non-ASCII gets prompt-free clipboard consent.
         self.assertTrue(self.invoke(op="type", label="City", text="Oslo")["executed"])
+        self.assertFalse(self.worker.request.call_args.args[0].get("clipboard", False))
+        self.assertTrue(self.invoke(op="type", label="City", text="東京")["executed"])
         self.assertTrue(self.worker.request.call_args.args[0]["clipboard"])
         self.assertEqual(self.invoke(op="type", label="Password", text="example")["error"], "handoff_required")
-        self.worker.request.assert_called_once()
+        self.assertEqual(self.worker.request.call_count, 2)
 
     def test_mode_is_local_only(self):
         server = MCPServer(self.worker, client_approval=True)

@@ -1186,22 +1186,23 @@ class RemoteAXClient:
         self._conn = None
         self._queue = None
         if dtx is not None:
-            if self._subscribed and not fast:
+            if self._subscribed:
                 try:
-                    await asyncio.wait_for(dtx._ctrl_channel.invoke("clientNeedsAccessibility:", False), 1.5)
+                    await asyncio.wait_for(
+                        dtx._ctrl_channel.invoke("clientNeedsAccessibility:", False),
+                        0.5 if fast else 1.5,
+                    )
                     self.cleanup["subscriptionStop"] = "acknowledged"
                 except Exception:
                     self.cleanup["subscriptionStop"] = "closed-before-ack"
-            elif self._subscribed:
-                self.cleanup["subscriptionStop"] = "fast-close"
             self._subscribed = False
             try:
-                await asyncio.wait_for(dtx.aclose(), 0.35 if fast else 3.0)
+                await asyncio.wait_for(dtx.aclose(), 0.5 if fast else 3.0)
             except Exception:
                 pass
         if conn is not None:
             try:
-                await asyncio.wait_for(conn.close(), 0.35 if fast else 2.0)
+                await asyncio.wait_for(conn.close(), 0.5 if fast else 2.0)
             except Exception:
                 pass
             self.cleanup["connectionClosed"] = True
@@ -1549,6 +1550,14 @@ class RemoteAXClient:
             t0 = time.monotonic()
 
             if retrigger:
+                # Drain any stale unsolicited notifications or prior dumps before re-requesting.
+                while not self._queue.empty():
+                    try:
+                        stale = self._queue.get_nowait()
+                        if not stale and self._fatal:
+                            raise RemoteAXError("malformed", self._fatal)
+                    except asyncio.QueueEmpty:
+                        break
                 await asyncio.wait_for(
                     self._dtx._ctrl_channel.invoke("clientNeedsAccessibility:", True, expects_reply=False),
                     min(timeout, 2.0),

@@ -216,7 +216,8 @@ class MCPServer:
             value = step["text"]
             # HID keys cover one line of US ASCII. Line breaks and other characters need paste.
             needs_paste = not value.isascii() or "\n" in value
-            if step.get("clipboard") is False or not prefer_paste(value):
+            wants_paste = step.get("clipboard") is True or prefer_paste(value)
+            if step.get("clipboard") is False or not wants_paste:
                 if needs_paste:
                     return "clipboard_permission_required"
                 step.pop("clipboard", None)
