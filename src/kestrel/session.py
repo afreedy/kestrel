@@ -169,6 +169,31 @@ def _control_at(snapshot, point):
     return hits[0][1]
 
 
+def _has_ax_controls(snapshot):
+    return "ax" in snapshot.sources_used and any(
+        c.source in ("ax", "fused") and c.role != "application" for c in snapshot.controls
+    )
+
+
+def _field_for_hint(snapshot, screen, label, region):
+    """Bind one exact visible hint to one empty, unlabeled editable control."""
+    lines = [line for line in getattr(screen, "lines", ())
+             if line.text.strip().casefold() == label.strip().casefold()
+             and (region is None or line.inside(region))]
+    if len(lines) != 1 or (lines[0].confidence is not None and lines[0].confidence < 0.8):
+        return None
+    hits = [c for c in snapshot.controls if c.visible_bounds and lines[0].inside(c.visible_bounds)
+            and c.role in ("text_field", "text_area", "search_field", "secure_text_field")]
+    if len(hits) != 1:
+        return None
+    field = hits[0]
+    if (field.source != "fused" or field.secure or field.disagreement or field.label
+            or field.external_process or not field.actionable or field.visible is False
+            or (field.value and not field.value_matches_placeholder)):
+        return None
+    return field
+
+
 def safe_error(exc):
     if isinstance(exc, RuntimeError) and str(exc) == "USB mirror unavailable":
         return "usb_stream_lost"
@@ -679,11 +704,10 @@ class Session:
         initial_mode = "still" if getattr(getattr(self.device, "video", None), "still", False) is True else "video"
         self.capture_manager = CaptureModeManager(initial_mode)
         self._live_ax_start_task: asyncio.Task | None = None
-        self._auto_ax_off: set[str] = set()
         self._route_note: str | None = None
 
     def start_live_ax(self, *, transport: str = "unknown") -> None:
-        """Start persistent AX notification streaming concurrently without adding cold-start latency."""
+        """Start AX notifications alongside capture so the first read can use a fresh push."""
         if os.getenv("KESTREL_LIVE_AX", "1") == "0":
             return
         rsd = getattr(getattr(self.device, "info", None), "rsd", None)
@@ -958,19 +982,19 @@ class Session:
             return a, "ocr:still_capture"
         if getattr(getattr(b, "info", None), "rsd", None) is None:
             return a, "ocr:no_ax"
-        bundle = self.last_launch or (self.world.snapshot.app.get("bundle_id") if self.world.snapshot else None)
-        if bundle and bundle in self._auto_ax_off:
-            return a, "ocr:app_without_ax"
         geom = self.geometry
         snap, ax_error = self.refs.latest, None
-        if snap is None or snap.input_generation != self._input_generation:
+        # A vision-only observation or an empty transition is not evidence that an
+        # entire app lacks accessibility. Never carry it across screens.
+        arrived = (snap.timestamps.get("ax_arrived_ns") if snap else None) or 0
+        if (snap is None or snap.input_generation != self._input_generation
+                or not _has_ax_controls(snap)
+                or time.monotonic_ns() - arrived > self.live_ax.stale_subscription_ms * 1e6):
             screen = await asyncio.to_thread(b.video.screen)
             snap, ax_error = await self._build_structured_snapshot(screen, view="elements")
-        if "ax" not in snap.sources_used or not any(c.source in ("ax", "fused") for c in snap.controls):
+        if not _has_ax_controls(snap):
             if ax_error:
-                # A failed read says nothing about the app. Try again on the next step.
                 return a, "ocr:ax_unavailable"
-            self._auto_ax_off.update(x for x in (snap.app.get("bundle_id"), bundle) if x)
             return a, "ocr:no_ax_controls"
         if coord:
             ctrl = _control_at(snap, point)
@@ -984,12 +1008,21 @@ class Session:
             # Tap the agent's exact point. A row's center can do something different from its checkbox.
             routed.update(ref=ctrl.ref, _auto_routed=True, _tap_point=point, _frame_guard=True)
             return routed, "ax"
+        region = parse_region(a.get("region"), geometry=geom)
         res = resolve_semantic_target(
-            SemanticQuery(exact_label=label, region=parse_region(a.get("region"), geometry=geom)),
+            SemanticQuery(exact_label=label, region=region),
             snap,
             registry=self.refs,
             geometry=geom,
         )
+        if isinstance(res, SemanticMiss) and res.reason == "target_not_found" and a["op"] == "type":
+            # A field's visible hint may exist only in the pixels. Resolve it to
+            # a real AX field, retaining ref validation and the normal input guards.
+            field = _field_for_hint(snap, self.world.latest_screen, label, region)
+            if field is not None:
+                routed = {k: v for k, v in a.items() if k not in ("label", "frame", "_menu_label", "_anticipated")}
+                routed.update(ref=field.ref, _auto_routed=True, _visual_hint=label)
+                return routed, "ax"
         if isinstance(res, SemanticMiss):
             return a, f"ocr:{res.reason}"
         ctrl = res.control
@@ -1791,6 +1824,11 @@ class Session:
                 return await self.withheld("interruption_blocked", start)
             if a.get("guard") and not workflow.has(current, a["guard"]):
                 return await self.withheld("guard_changed", start)
+            if a.get("_visual_hint"):
+                field = _field_for_hint(active_snap, current, a["_visual_hint"],
+                                        parse_region(a.get("region"), geometry=geom))
+                if field is not ctrl:
+                    return await self.withheld("guard_changed", start)
             if a.get("_frame_guard") and self.previous is not None:
                 tx, ty = a["_tap_point"]
                 if not guard_for(self.previous, {"op": "tap", "x": tx, "y": ty}, geometry=geom)(current):
@@ -1888,6 +1926,7 @@ class Session:
             has_check = expect_val is not None or routed_type
             wait_s = self._remaining(a.get("wait_ms", 2500) / 1000)
             text_ok = None
+            early_ax = False
             if text_expect or routed_type:
                 type_args = {"op": "type", "text": plan.text} if routed_type else None
 
@@ -1896,7 +1935,6 @@ class Session:
                         return workflow.expect_seen(screen_now, expect_val, current)
                     return readback.typed_value(current, screen_now, type_args, (pt_x, pt_y))
 
-                early_ax = False
                 if routed_type and not _text_check(after_vis):
                     # The AX value is the strongest evidence for typed text. Check it before waiting on OCR.
                     probe_snap, _ = await self._build_structured_snapshot(after_vis, view="elements")
@@ -1912,11 +1950,16 @@ class Session:
                 data = await self.snapshot(after_vis, start, timing)
             finally:
                 self._defer_image = prev_defer
-            after_snap, ax_fb = await self._build_structured_snapshot(
-                after_vis,
-                ax_hint=a.get("ax") if need_post_ax else "off",
-                view=post_view or "elements",
-            )
+            # Keep a confirmed AX readback. A second poll can lose the evidence
+            # if the field closes or the connection times out.
+            if early_ax and post_view is None:
+                after_snap, ax_fb = probe_snap, None
+            else:
+                after_snap, ax_fb = await self._build_structured_snapshot(
+                    after_vis,
+                    ax_hint=a.get("ax") if need_post_ax else "off",
+                    view=post_view or "elements",
+                )
             control_check = typed_expect is not None and any(
                 getattr(typed_expect, k) is not None
                 for k in ("checked", "value_equals", "value_contains", "value_empty", "enabled", "selected", "focused")

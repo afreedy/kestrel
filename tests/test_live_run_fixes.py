@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from kestrel.ax_archive import AXRect, AXTranslationObject
-from kestrel.ax_remote import AXAppInfo, AXTreeSnapshot, parse_explicit_snapshot
+from kestrel.ax_remote import AXAppInfo, AXTreeSnapshot, RemoteAXClient, RemoteAXError, parse_explicit_snapshot
 from kestrel.bridge import Bridge
 from kestrel.execution import LiveAXManager, SingleInputDriverGuard, plan_text_entry
 from kestrel.geometry import DEFAULT_GEOMETRY
@@ -196,6 +197,46 @@ class LiveAXCache(unittest.IsolatedAsyncioTestCase):
             root_keys=("1:n0",),
             nodes=(_ax_node("n1", role="button", label=label, visible=True, frame=(10, 100, 80, 40)),),
         )
+
+    async def test_only_missing_hit_enters_probe_recovery(self):
+        client = RemoteAXClient(Mock())
+        client._queue = asyncio.Queue()
+        client._dtx = Mock()
+        client._dtx._ctrl_channel.invoke = AsyncMock(side_effect=lambda *args: client._queue.put_nowait(b"reply"))
+        for req, error, expected in ((6, 8, "no_ax_hit"), (6, 1, "refused"), (1, 8, "refused")):
+            response = {"associatedRequestType": req, "error": error}
+            with patch("kestrel.ax_remote.decode_archive", return_value=response), self.assertRaises(RemoteAXError) as ex:
+                await client._send_request(req, {"point": (1.0, 2.0)} if req == 6 else {"pid": 1})
+            self.assertEqual(ex.exception.code, expected)
+
+    async def test_initial_subscription_gets_first_chance(self):
+        mgr, reader = self._manager(None)
+        wm = WorldModel()
+        mgr._world = wm
+        mgr._sub_client.notification_count = 0
+        live = self._tree("subscribed_initial", "Reply", time.monotonic_ns())
+
+        def push():
+            wm.ingest_ax(live, mode="live_subscription")
+            mgr._tree_ready.set()
+
+        asyncio.get_running_loop().call_soon(push)
+        self.assertEqual(await mgr.get_fresh_tree(Mock(), wm), (live, None))
+        reader.read_snapshot.assert_not_awaited()
+
+    async def test_empty_or_missed_probe_gets_one_dump_and_denial_stops(self):
+        from dataclasses import replace
+        tree = self._tree("subscribed_full", "Reply", time.monotonic_ns())
+        for first in ((None, "no_ax_hit"), (None, "timed_out"), (replace(tree, nodes=()), None)):
+            mgr, reader = self._manager(None)
+            reader.retire = AsyncMock()
+            reader.read_snapshot.side_effect = [first, (tree, None)]
+            self.assertEqual(await mgr.get_fresh_tree(Mock(), WorldModel()), (tree, None))
+            self.assertEqual([c.kwargs["mode"] for c in reader.read_snapshot.await_args_list], ["snapshot", "dump"])
+        mgr, reader = self._manager(None)
+        reader.read_snapshot.return_value = (None, "refused")
+        self.assertEqual(await mgr.get_fresh_tree(Mock(), WorldModel()), (None, "refused"))
+        reader.read_snapshot.assert_awaited_once()
 
     async def test_push_that_lands_right_after_input_is_not_trusted(self):
         polled = self._tree("explicit_snapshot", "Polled", time.monotonic_ns())

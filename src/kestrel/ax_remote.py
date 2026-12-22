@@ -1105,7 +1105,8 @@ class RemoteAXClient:
         if self._dtx is not None:
             return self.device_api_version
 
-        services = getattr(self.rsd, "peer_info", {}).get("Services", {})
+        peer = getattr(self.rsd, "peer_info", None)
+        services = peer.get("Services", {}) if isinstance(peer, dict) else {}
         desc = services.get(REMOTE_AX_SERVICE) if isinstance(services, dict) else None
         if not isinstance(desc, dict) or not str(desc.get("Port", "")).isdigit():
             raise RemoteAXError("missing", f"{REMOTE_AX_SERVICE} is not advertised on this connection")
@@ -1254,6 +1255,9 @@ class RemoteAXClient:
                             raise RemoteAXError("malformed", "AX unsolicited notification budget exceeded")
                         continue
                     err = fields.get("error")
+                    if request_type == 6 and err == 8:
+                        # A point may have no accessible hit even on a populated screen.
+                        raise RemoteAXError("no_ax_hit", "No AX element at the probe point")
                     if err not in (None, 0):
                         raise RemoteAXError("refused", f"AX request type={request_type} error={err}")
                     if request_type == 2 and attribute_type:

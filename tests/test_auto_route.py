@@ -148,14 +148,59 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(args["_auto_routed"])
         self.assertNotIn("label", args)
 
-    async def test_app_without_ax_is_remembered_and_skipped(self):
+    async def test_empty_screen_does_not_disable_an_app(self):
         self.nodes = ()
         self.sess.last_launch = "com.example.canvas"
-        self.assertEqual((await self.sess._auto_route({"op": "tap", "label": "Play"}))[1], "ocr:no_ax_controls")
-        calls = self.sess.live_ax.get_fresh_tree.await_count
-        self.sess._input_generation += 1
-        self.assertEqual((await self.sess._auto_route({"op": "tap", "label": "Play"}))[1], "ocr:app_without_ax")
-        self.assertEqual(self.sess.live_ax.get_fresh_tree.await_count, calls)
+        action = {"op": "tap", "label": "Play"}
+        self.assertEqual((await self.sess._auto_route(action))[1], "ocr:no_ax_controls")
+        self.nodes = (_node("play", "button", "Play", (20, 180, 90, 40)),)
+        self.assertEqual((await self.sess._auto_route(action))[1], "ax")
+
+    async def test_unlabeled_field_routes_and_verifies_once(self):
+        typed = []
+        hint = Line("Find products", (92, 108, 174, 129), 0.99)
+
+        async def enter(x, y, text, **kw):
+            typed.append(text)
+            return Result(0.0, 1.0, 2.0, 1, 0.0)
+
+        def tree(*args, **kwargs):
+            field = _node("f", "search_field", None, (80, 100, 300, 40))
+            if typed:
+                from dataclasses import replace
+                field = replace(field, value=typed[-1])
+            return self._tree_with((field,)), None
+
+        self.sess.device.focus_and_type_fast = enter
+        self.sess.device.video.screen = Mock(side_effect=lambda *a, **kw: _make_screen((hint,) if not typed else ()))
+        self.sess.live_ax.get_fresh_tree = AsyncMock(side_effect=tree)
+        res = await self.sess.run(dict(op="type", label="Find products", text="coffee"))
+        self.assertEqual(res.get("routed"), "ax", res)
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["verification"]["source"], "ax_state")
+        self.assertEqual(typed, ["coffee"])
+        self.sess.ax_reader.revalidate.assert_awaited_once()
+        self.assertEqual(self.sess.live_ax.get_fresh_tree.await_count, 2)
+
+    async def test_hint_disappearing_before_input_withholds(self):
+        self.nodes = (_node("f", "text_field", None, (80, 100, 300, 40)),)
+        frames = iter([_make_screen((Line("Reply", (92, 108, 147, 130), 1.0),))])
+        self.sess.device.video.screen = Mock(side_effect=lambda *a, **kw: next(frames, _make_screen()))
+        res = await self.sess.run(dict(op="type", label="Reply", text="draft"))
+        self.assertEqual(res.get("error"), "guard_changed", res)
+        self.sess.device.focus_and_type_fast.assert_not_awaited()
+
+    async def test_hint_does_not_guess_ambiguous_secure_or_occupied_fields(self):
+        from dataclasses import replace
+        from kestrel.session import _field_for_hint
+        field = _node("f", "text_field", None, (80, 100, 300, 40))
+        hint = Line("Reply", (92, 108, 147, 130), 1.0)
+        for node, lines in ((field, (hint, hint)), (replace(field, secure=True), (hint,)),
+                            (replace(field, value="draft"), (hint,)), (field, (replace(hint, confidence=0.3),))):
+            self.nodes = (node,)
+            screen = _make_screen(lines)
+            snap, _ = await self.sess._build_structured_snapshot(screen)
+            self.assertIsNone(_field_for_hint(snap, screen, "Reply", None))
 
 
 if __name__ == "__main__":

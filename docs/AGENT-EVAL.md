@@ -6,6 +6,10 @@ Kestrel can route ordinary label taps, label typing and coordinate taps through 
 - `routed: "ocr:<reason>"` means it stayed on the OCR path, and the reason says why. For example, `target_not_found`, `ambiguous_target`, `no_control_at_point`, `review_label`, `args` or `no_ax_controls`.
 - A batch result also carries `routed: {"ax": n, "ocr": m}`.
 
+If a field has no accessibility label, the router can match a unique visible hint inside an empty editable field. It rechecks the hint and the accessibility target before typing. An empty observation no longer disables accessibility for the rest of the app session.
+
+For capture diagnostics, inspect `live_ax.last_decision` on an elements observation. `subscription` used a fresh push. `dump_after:no_ax_hit` means the initial point missed and the reader tried a separate tree dump. Check the returned sources to see whether it succeeded.
+
 A routed tap on a switch or checkbox checks that its state flipped. A routed tap on an unselected tab checks that it became selected. If the check doesn't confirm, the result has `implicit_check: "unconfirmed"` instead of an error.
 
 Set `KESTREL_AUTO_AX=0` to turn routing off.
