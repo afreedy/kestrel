@@ -42,7 +42,28 @@ def _cmd_pair(args: argparse.Namespace) -> int:
                 print(f"{idx}. {dev['udid']} ({dev['connection_type']})")
         return 0
 
-    outcome = asyncio.run(pair_device(udid=args.udid, verify_display=not args.skip_display))
+    if args.paired:
+        from .state import read_device_record, read_device_records
+        primary = (read_device_record() or {}).get("udid")
+        records = read_device_records()
+        if args.json:
+            _print_json({"default_udid": primary, "devices": records})
+        elif not records:
+            print("No paired Kestrel devices.")
+        else:
+            for idx, rec in enumerate(records, 1):
+                tag = " (default)" if rec.get("udid") == primary else ""
+                name = rec.get("name") or rec.get("product_type") or "iOS Device"
+                print(f"{idx}. {name} — {rec['udid']} ({rec.get('product_type', 'unknown')}){tag}")
+        return 0
+
+    outcome = asyncio.run(
+        pair_device(
+            udid=args.udid,
+            verify_display=not args.skip_display,
+            set_default=not args.keep_default,
+        )
+    )
     if args.json:
         _print_json(outcome.to_dict())
     elif outcome.ok:
@@ -181,9 +202,11 @@ def build_parser() -> argparse.ArgumentParser:
     wizard.add_argument("--dry-run", action="store_true", help="Preview client registration without accessing your phone.")
     wizard.set_defaults(func=setup)
 
-    p_pair = sub.add_parser("pair", help="Pair and pin a USB iPhone for Kestrel.")
+    p_pair = sub.add_parser("pair", help="Pair and pin a USB iPhone or iPad for Kestrel.")
     p_pair.add_argument("--list", action="store_true", help="List connected USB iOS devices.")
+    p_pair.add_argument("--paired", action="store_true", help="List already paired Kestrel devices.")
     p_pair.add_argument("--udid", help="Select a specific USB UDID when multiple devices are connected.")
+    p_pair.add_argument("--keep-default", action="store_true", help="Add this device without replacing the default paired device.")
     p_pair.add_argument("--unpair", action="store_true", help="Clear the paired device record.")
     p_pair.add_argument("--skip-display", action="store_true", help="Skip live CoreDevice display check during pairing.")
     p_pair.add_argument("--json", action="store_true", help="Output JSON.")

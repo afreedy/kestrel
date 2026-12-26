@@ -115,10 +115,12 @@ class Refused(Exception):
     pass
 
 
-def paired_device() -> str:
+def paired_device(selector: str | None = None) -> str:
     try:
-        return _paired_device()
+        return _paired_device(selector)
     except LookupError as exc:
+        if selector:
+            raise Refused(str(exc)) from exc
         raise Refused("Missing paired iPhone identity") from exc
 
 
@@ -142,7 +144,13 @@ def _same_control(snapshot, ctrl):
 
 # Worker envelope fields have already been consumed by the transport and
 # cancellation checks. Never ignore unknown keys or approval/verification data.
-ROUTING_METADATA = frozenset({"_marker", "_build", "_progress", "close", "capture"})
+ROUTING_METADATA = frozenset({"_marker", "_build", "_progress", "close", "capture", "device", "_reread"})
+
+# What a live check says when the tree it came from describes another page.
+WRONG_TREE = frozenset({
+    "target_covered", "target_covered_other_app", "target_label_changed", "target_identifier_changed",
+    "target_hidden", "target_offscreen",
+})
 
 # Keys a plain label tap or type may carry and still be routed through the AX world model.
 # Anything else (coordinates, near, strict, conditions, visual checks) keeps the OCR path.
@@ -703,6 +711,7 @@ class Session:
         self.refs = RefRegistry()
         self.ax_reader = IsolatedAXReader()
         self.live_ax = LiveAXManager(self.ax_reader)
+        self.live_ax.picture = lambda: getattr(getattr(self.device, "video", None), "_frame", None)
         self.fast_path = FastPathPolicy()
         self.reval_cache = RevalidationCache()
         self.scroll_tracker = ScrollTracker(self.geometry)
@@ -1089,7 +1098,10 @@ class Session:
         screen = None
         if (snap is None or snap.input_generation != self._input_generation
                 or not _has_ax_controls(snap)
-                or time.monotonic_ns() - arrived > cache_window_ms * 1e6):
+                or time.monotonic_ns() - arrived > cache_window_ms * 1e6
+                or self.live_ax.disproved(arrived)
+                or (time.monotonic_ns() - arrived > self.live_ax.stale_subscription_ms * 1e6
+                    and self.live_ax.picture_moved_on(self.world))):
             # A fresh tree costs about a second on the phone. Coordinates need none, and text
             # that is visible exactly once is tapped from the pixels in well under that.
             if coord:
@@ -2047,6 +2059,7 @@ class Session:
             snap_data = await self.snapshot(final_vis, start)
             return {**snap_data, **goal_res, "frame": snap_data["frame"]}
 
+        asked = a
         if op in ("tap", "type") and not plans.semantic_target(a):
             try:
                 a, self._route_note = await self._auto_route(a)
@@ -2190,6 +2203,10 @@ class Session:
                             or fresh.secure or fresh.external_process or fresh.role != ctrl.ax_node.role
                             or not (box[0] <= x <= box[2] and box[1] <= y <= box[3])):
                         ok_reval, reval_reason = False, "source_disagreement"
+                if not ok_reval and reval_reason in WRONG_TREE and asked.get("label") and not asked.get("_reread"):
+                    # Nothing was sent. The words may well be on the page that replaced this one.
+                    self.live_ax.distrust(self.world)
+                    return await self._run_op({**asked, "_reread": True})
                 if not ok_reval:
                     out = await self.withheld(reval_reason, start, args=a)
                     out["receipt"] = ActionReceipt(
@@ -3280,7 +3297,7 @@ async def serve(spare):
     if request.get("_build") != BUILD:
         raise Refused("Kestrel version changed. Restart the engine.")
     still = request.get("capture") == "still"
-    serial = paired_device()
+    serial = paired_device(request.get("device"))
     async with open_phone(serial, still) as (route, b):
         session = Session(b, serial, require_engine_approval=True)
         session.start_live_ax(transport=route)

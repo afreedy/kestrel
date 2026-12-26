@@ -82,6 +82,37 @@ class AutoRoute(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["verification"]["source"], "ax_state")
         self.assertEqual(self.tab[0], "World Clock")
 
+    async def test_a_tap_the_tree_got_wrong_is_read_again_once(self):
+        old = _node("n1", "button", "Search", (20, 120, 180, 40))
+        new = _node("n9", "button", "Search", (200, 500, 180, 40))
+        self.nodes = (old,)
+        await self._read_tree()
+        # Revalidation runs because the snapshot is over two seconds old.
+        snap = self.sess.refs.latest
+        snap.timestamps["ax_arrived_ns"] = time.monotonic_ns() - int(3e9)
+        self.nodes = (new,)
+        self.sess.ax_reader.revalidate.return_value = (False, "target_covered", old)
+        reads = self.sess.live_ax.get_fresh_tree.await_count
+        self.sess.live_ax.distrust = Mock(side_effect=lambda world: setattr(
+            self.sess.live_ax, "_disproved_ns", snap.timestamps["ax_arrived_ns"]))
+        res = await self.sess.run({"op": "tap", "label": "Search"})
+        self.assertTrue(res["executed"], res)
+        self.assertEqual(self.sess.live_ax.get_fresh_tree.await_count, reads + 1)
+        self.assertEqual(self.taps, [(290, 520)])
+
+    async def test_a_tap_that_stays_covered_is_still_withheld(self):
+        self.nodes = (_node("n1", "button", "Search", (20, 120, 180, 40)),)
+        await self._read_tree()
+        self.sess.live_ax.get_fresh_tree.side_effect = lambda *a, **kw: (
+            replace(self._tree(), arrived_ns=time.monotonic_ns() - int(3e9)), None)
+        self.sess.refs.latest.timestamps["ax_arrived_ns"] = time.monotonic_ns() - int(3e9)
+        self.sess.ax_reader.revalidate.return_value = (False, "target_covered", None)
+        res = await self.sess.run({"op": "tap", "label": "Search"})
+        self.assertFalse(res["executed"])
+        self.assertEqual(res["error"], "target_covered")
+        self.assertEqual(self.sess.ax_reader.revalidate.await_count, 2)
+        self.assertEqual(self.taps, [])
+
     async def _read_tree(self):
         await self.sess._build_structured_snapshot(_make_screen(), view="elements")
 

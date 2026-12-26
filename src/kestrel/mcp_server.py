@@ -18,6 +18,7 @@ from .guidance import START, GUIDE, POLICIES, TIPS
 from .interrupt import InterruptController
 from .plans import bind, reusable
 from .routines import expand
+from .state import paired_geometry
 from .validator import SCHEMA, expand_select, normalize, simplify, validate
 from .worker import Worker
 
@@ -137,6 +138,7 @@ class MCPServer:
         self.last_session_id: str | None = None
         self.last_frame_id: str | None = None
         self.geometry = DEFAULT_GEOMETRY
+        self.active_device: str | None = None
         self.verified_scope = None
 
     def _send_progress(self, token, progress, total, op):
@@ -254,14 +256,22 @@ class MCPServer:
         args = strip_untrusted_authorization(raw_args) if self.enforce_approvals else raw_args
 
         try:
+            req_device = args.get("device") if isinstance(args, dict) else None
+            if isinstance(args, dict) and args.get("op") == "prepare_message":
+                geom = self.geometry
+            elif self.last_frame_id and (req_device is None or req_device == self.active_device):
+                geom = self.geometry
+            elif req_device:
+                geom = paired_geometry(req_device) or DEFAULT_GEOMETRY
+            else:
+                geom = DEFAULT_GEOMETRY
             if isinstance(args, dict) and "op" in args:
                 if args.get("op") == "verified_tap" and self.verified_scope:
                     session, scope = self.verified_scope
                     if (session == self.last_session_id and args.get("frame") == self.last_frame_id
-                            and set(args) <= {"op", "frame", "close", "approval_id"}):
+                            and set(args) <= {"op", "frame", "close", "approval_id", "device"}):
                         args = {**scope, **args}
-                args = normalize(args, notes)
-            geom = self.geometry if isinstance(args, dict) and args.get("op") == "prepare_message" else DEFAULT_GEOMETRY
+                args = normalize(args, notes, geometry=geom)
             validate(args, geometry=geom)
             agent_op = args["op"]
             planned = [dict(step) for step in args["steps"]] if agent_op == "batch" else None
@@ -294,12 +304,16 @@ class MCPServer:
                 self.launched_bundle = None
                 self.interrupts.stop("user_stop")
                 self.worker.close()
+                self.geometry = DEFAULT_GEOMETRY
+                self.active_device = None
                 return result_content({"stop_requested": True, "closed": True, "build": BUILD})
             if args["op"] == "close":
                 self.launched_bundle = None
                 self.approvals.revoke_all("session_closed")
                 self.worker.close()
                 self.last_frame_id = self.last_session_id = None
+                self.geometry = DEFAULT_GEOMETRY
+                self.active_device = None
                 return result_content({"closed": True})
 
             if self.enforce_approvals:
@@ -351,13 +365,13 @@ class MCPServer:
                 args = {
                     "op": "batch",
                     "steps": expand(args),
-                    **{k: args[k] for k in ("capture", "close") if k in args},
+                    **{k: args[k] for k in ("capture", "close", "device") if k in args},
                 }
             elif args["op"] == "select":
                 args = {
                     "op": "batch",
                     "steps": expand_select(args, mark=True),
-                    **{k: args[k] for k in ("capture", "close", "budget_ms") if k in args},
+                    **{k: args[k] for k in ("capture", "close", "budget_ms", "device") if k in args},
                 }
 
             if args["op"] == "batch":
@@ -416,11 +430,15 @@ class MCPServer:
             self.last_session_id = data["session"]
         if data.get("frame"):
             self.last_frame_id = data["frame"]
+            if "device" in args:
+                self.active_device = args["device"]
             if data.get("size") and data.get("point_scale"):
-                self.geometry = ScreenGeometry(*data["size"], data["point_scale"])
+                self.geometry = ScreenGeometry(*data["size"], data["point_scale"], data.get("orientation", "rot0"))
 
         if data.get("closed"):
             self.last_frame_id = self.last_session_id = None
+            self.geometry = DEFAULT_GEOMETRY
+            self.active_device = None
             self.approvals.revoke_all("session_closed")
         self._learn(agent_op, planned, data)
         if self.record_adoption:

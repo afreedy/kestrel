@@ -1073,6 +1073,10 @@ class LiveAXManager:
         self.last_decision: str | None = None
         self._tree_ready = asyncio.Event()
         self._prefer_dump_bundles: set[str] = set()
+        # Returns the newest video frame. Set by the session.
+        self.picture = None
+        self._pictured: tuple[int, Any] = (0, None)
+        self._disproved_ns = 0
 
     @property
     def subscription_active(self) -> bool:
@@ -1092,6 +1096,7 @@ class LiveAXManager:
             await asyncio.wait_for(client.connect(timeout=2.5), 3.0)
 
             def received(tree):
+                self._remember_picture(tree)
                 world.ingest_ax(tree, mode="live_subscription")
                 self._tree_ready.set()
 
@@ -1103,6 +1108,49 @@ class LiveAXManager:
             self.subscription_failures += 1
             world.record_source_failure("ax", f"subscription_start_failed:{type(exc).__name__}")
             return False
+
+    def _remember_picture(self, tree) -> None:
+        """Keep the frame on screen when a tree arrived, to tell later if it still fits."""
+        self._pictured = (tree.arrived_ns, self._frame_now())
+
+    def distrust(self, world) -> None:
+        """A live check contradicted the latest tree. Never serve it again."""
+        self._disproved_ns = getattr(world.latest_ax, "arrived_ns", 0) or 0
+
+    def disproved(self, arrived_ns: int) -> bool:
+        return bool(arrived_ns) and arrived_ns == self._disproved_ns
+
+    def _frame_now(self):
+        try:
+            return self.picture() if self.picture is not None else None
+        except Exception:
+            return None
+
+    def picture_moved_on(self, world) -> bool:
+        """True when the screen no longer looks as it did when the latest tree arrived.
+
+        A page can finish loading after its tree arrived, and iOS doesn't always push again.
+        The screen is then perfectly still, but the tree describes the page before it.
+        """
+        tree = world.latest_ax
+        arrived, before = self._pictured
+        if tree is None or before is None or tree.arrived_ns != arrived:
+            return False
+        frame = self._frame_now()
+        if frame is None or frame is before:
+            return False
+        try:
+            then, now = before.thumb, frame.thumb
+        except Exception:
+            return False
+        if now.size != then.size:
+            return True
+        geom = world.geometry
+        top = geom.status_bar_height + 4
+        # Bands, so a new page under an unchanged header still counts.
+        step = max(1, (geom.height - top) // 4)
+        bands = [(0, y, geom.width, min(geom.height, y + step)) for y in range(top, geom.height - 16, step)]
+        return region_p90_diff(then, now, bands, geometry=geom) > 8
 
     def prefer_dump(self, bundle_id: str | None) -> None:
         if bundle_id:
@@ -1127,6 +1175,8 @@ class LiveAXManager:
             return "not_subscribed_tree"
         if not any(not n.is_application and n.visible is not False for n in tree.nodes):
             return "empty_tree"
+        if self.disproved(tree.arrived_ns):
+            return "tree_disproved"
         if ax_obs.input_generation != world.input_generation:
             return "input_since_tree"
         arrived = getattr(tree, "arrived_ns", 0) or ax_obs.observed_at_ns
@@ -1144,6 +1194,8 @@ class LiveAXManager:
             )
             if not quiet_ok:
                 return "tree_too_old"
+            if self.picture_moved_on(world):
+                return "picture_changed_since_tree"
         return None
 
     def telemetry(self) -> dict[str, Any]:
@@ -1275,6 +1327,7 @@ class LiveAXManager:
                 self.last_decision = "subscription_stale_fallback"
                 return latest, None
         if tree is not None:
+            self._remember_picture(tree)
             world.ingest_ax(tree, mode=f"polling:{mode}", rebuild_snapshot=False)
         elif err:
             world.record_source_failure("ax", err)

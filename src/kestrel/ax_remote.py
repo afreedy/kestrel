@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 from typing import Any, Literal
 
@@ -359,6 +359,8 @@ class AXNode:
     attribute_source: str = "ax"
     inferred_fields: tuple[str, ...] = ()
     translation: AXTranslationObject | None = field(default=None, repr=False)
+    # Set when iOS gives this element's place on the touch panel instead of the upright screen.
+    panel: ScreenGeometry | None = field(default=None, repr=False)
 
     @property
     def box(self) -> tuple[float, float, float, float] | None:
@@ -714,6 +716,48 @@ def parse_explicit_snapshot(
     )
 
 
+SPRINGBOARD = "com.apple.springboard"
+
+
+def _upright(node: AXNode, panel: ScreenGeometry | None) -> AXNode:
+    """Move an element iOS placed on the panel to where it is on the upright screen."""
+    if panel is None:
+        return node
+    # The application's own box is already the upright screen.
+    keep = node.is_application
+    return replace(
+        node,
+        panel=panel,
+        frame=node.frame if keep or node.frame is None else panel.rect_from_panel(node.frame),
+        activation_point=(
+            node.activation_point if keep or node.activation_point is None else panel.from_panel(node.activation_point)
+        ),
+    )
+
+
+def upright_tree(tree: AXTreeSnapshot, geometry: ScreenGeometry | None) -> AXTreeSnapshot:
+    """On a turned iPad, apps describe the upright screen, but iOS's own pages (Home Screen,
+    Control Center, sharing) describe the panel, while still giving the upright size."""
+    if geometry is None or geometry.hid_orientation == "rot0":
+        return tree
+
+    def is_system(app: AXAppInfo) -> bool:
+        if app.bundle_id is not None or app.name is not None:
+            return app.bundle_id == SPRINGBOARD
+        # A dump names no bundle, and SpringBoard has no name. A box past the panel's side
+        # can only be upright.
+        return not any(
+            n.frame is not None and not n.is_application and n.app_pid == app.pid
+            and n.frame[0] + n.frame[2] > geometry.panel_width + 1
+            for n in tree.nodes
+        ) or geometry.panel_width == geometry.width
+
+    system = {app.pid for app in tree.apps if is_system(app)}
+    if not system:
+        return tree
+    return replace(tree, nodes=tuple(_upright(n, geometry) if n.app_pid in system else n for n in tree.nodes))
+
+
 @dataclass
 class RawDump:
     kind: Literal["initial", "additional", "other"]
@@ -1062,7 +1106,7 @@ class RemoteAXClient:
                         device_api_version=self.device_api_version,
                         include_offscreen=include_offscreen,
                     )
-                    res = on_snapshot(tree)
+                    res = on_snapshot(upright_tree(tree, geometry))
                     if asyncio.iscoroutine(res):
                         await res
                 elif dump.kind == "additional" and pending_initial is not None:
@@ -1084,7 +1128,7 @@ class RemoteAXClient:
                             device_api_version=self.device_api_version,
                             include_offscreen=include_offscreen,
                         )
-                        res = on_snapshot(tree)
+                        res = on_snapshot(upright_tree(tree, geometry))
                         if asyncio.iscoroutine(res):
                             await res
                     else:
@@ -1289,7 +1333,12 @@ class RemoteAXClient:
             raise RemoteAXError("mismatch", f"AX application root mismatch for pid={pid}")
         return tok
 
-    async def raw_hit_test(self, point: tuple[float, float], *, timeout: float = 2.5) -> AXTranslationObject:
+    async def raw_hit_test(
+        self, point: tuple[float, float], *, geometry: ScreenGeometry | None = None, timeout: float = 2.5
+    ) -> AXTranslationObject:
+        """`point` is upright when `geometry` is given. iOS wants it on the panel."""
+        if geometry is not None:
+            point = geometry.to_panel(point)
         res = await self._send_request(6, {"point": point, "displayId": 0}, timeout=timeout)
         tok = extract_translation_object(res)
         if tok is None:
@@ -1320,12 +1369,13 @@ class RemoteAXClient:
         point: tuple[float, float],
         *,
         expected_node: AXNode | None = None,
+        geometry: ScreenGeometry | None = None,
         timeout: float = 2.5,
     ) -> AXHitTestResult:
         """Candidate B: frontmost point lookup + live attribute check."""
         async with self._req_lock:
             t0 = time.monotonic()
-            tok = await self.raw_hit_test(point, timeout=timeout)
+            tok = await self.raw_hit_test(point, geometry=geometry, timeout=timeout)
             attrs = await self.query_attributes(tok, STATE_ATTRS, timeout=timeout)
             node = _node_from_axp_attrs(
                 node_id="hit0",
@@ -1387,7 +1437,7 @@ class RemoteAXClient:
             raise RemoteAXError("missing_translation_token", "AX node has no translation token")
         async with self._req_lock:
             attrs = await self.query_attributes(node.translation, STATE_ATTRS, timeout=timeout)
-            return _node_from_axp_attrs(
+            return _upright(_node_from_axp_attrs(
                 node_id=node.node_id,
                 tok=node.translation,
                 attrs=attrs,
@@ -1398,7 +1448,7 @@ class RemoteAXClient:
                 app_pid=node.app_pid,
                 is_application=node.is_application,
                 attribute_source="revalidated",
-            )
+            ), node.panel)
 
     async def revalidate_element(
         self,
@@ -1415,7 +1465,7 @@ class RemoteAXClient:
                 attrs = await self.query_attributes(node.translation, STATE_ATTRS, timeout=timeout)
             except RemoteAXError as exc:
                 return False, exc.code, None
-            fresh = _node_from_axp_attrs(
+            fresh = _upright(_node_from_axp_attrs(
                 node_id=node.node_id,
                 tok=node.translation,
                 attrs=attrs,
@@ -1426,7 +1476,7 @@ class RemoteAXClient:
                 app_pid=node.app_pid,
                 is_application=node.is_application,
                 attribute_source="revalidated",
-            )
+            ), node.panel)
             if fresh.enabled is False:
                 return False, "target_disabled", fresh
             if fresh.visible is False:
@@ -1445,7 +1495,7 @@ class RemoteAXClient:
             # A probe that finds nothing says nothing about the element, whose own
             # attributes were just re-read. Only a different answer counts against it.
             try:
-                hit_tok = await self.raw_hit_test(pt, timeout=timeout)
+                hit_tok = await self.raw_hit_test(pt, geometry=geometry, timeout=timeout)
             except RemoteAXError:
                 return True, "ok", fresh
             if hit_tok.pid != node.pid:
@@ -1464,6 +1514,8 @@ class RemoteAXClient:
                 hit_frame = _extract_rect(hit_attrs.get(ATTR_FRAME))
                 if hit_frame is None or fresh.frame is None:
                     return False, "target_covered", fresh
+                if node.panel is not None:
+                    hit_frame = node.panel.rect_from_panel(hit_frame)
                 hx, hy, hw, hh = hit_frame
                 fx, fy, fw, fh = fresh.frame
                 inside_parent = (
@@ -1499,7 +1551,7 @@ class RemoteAXClient:
                         probe_pt = (geometry.width * 0.5, geometry.height * 0.28)
                     else:
                         probe_pt = (200.0, 260.0)
-                hit_tok = await self.raw_hit_test(probe_pt, timeout=timeout)
+                hit_tok = await self.raw_hit_test(probe_pt, geometry=geometry, timeout=timeout)
                 pid = hit_tok.pid
 
             root = await self.get_application(pid, timeout=timeout)
@@ -1515,7 +1567,7 @@ class RemoteAXClient:
                 if root_after.key != root.key:
                     raise RemoteAXError("stale", "AX application root identity changed during snapshot")
                 if probe_pt is not None:
-                    hit_after = await self.raw_hit_test(probe_pt, timeout=min(timeout, 2.0))
+                    hit_after = await self.raw_hit_test(probe_pt, geometry=geometry, timeout=min(timeout, 2.0))
                     if hit_after.pid != root.pid:
                         raise RemoteAXError("stale", "Foreground AX process changed during snapshot")
             if self.input_generation != in_gen:
@@ -1523,7 +1575,7 @@ class RemoteAXClient:
 
             arrived_ns = time.monotonic_ns()
             latency_ms = (time.monotonic() - t0) * 1000.0
-            return parse_explicit_snapshot(
+            return upright_tree(parse_explicit_snapshot(
                 native,
                 root,
                 generation=gen,
@@ -1535,7 +1587,7 @@ class RemoteAXClient:
                 device_api_version=self.device_api_version,
                 max_nodes=max_nodes,
                 max_depth=max_depth,
-            )
+            ), geometry)
 
     async def capture_subscribed_dump(
         self,
@@ -1608,7 +1660,7 @@ class RemoteAXClient:
             mode: Literal["subscribed_initial", "subscribed_full"] = (
                 "subscribed_full" if merged_dump is not None else "subscribed_initial"
             )
-            return build_tree_from_dump(
+            return upright_tree(build_tree_from_dump(
                 final_dump,
                 mode=mode,
                 generation=gen,
@@ -1619,7 +1671,7 @@ class RemoteAXClient:
                 display_geometry=geometry.to_dict() if geometry is not None else None,
                 device_api_version=self.device_api_version,
                 include_offscreen=include_offscreen,
-            )
+            ), geometry)
 
 
 async def probe_remote_ax(
@@ -1655,7 +1707,7 @@ async def probe_remote_ax(
         )
         # Mode B: targeted hit test
         try:
-            hit = await client.hit_test(center, timeout=min(timeout, 3.0))
+            hit = await client.hit_test(center, geometry=geometry, timeout=min(timeout, 3.0))
             modes["hit_test"] = {
                 "ok": True,
                 "latency_ms": round(hit.latency_ms, 1),

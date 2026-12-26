@@ -83,11 +83,12 @@ async def pair_device(
     udid: str | None = None,
     verify_display: bool = True,
     first_only: bool = False,
+    set_default: bool = True,
     list_usb: Callable | None = None,
     lockdown_pair: Callable | None = None,
     probe_display: Callable | None = None,
 ) -> PairingOutcome:
-    """Pair and pin one trusted USB iPhone to Kestrel's local state directory."""
+    """Pair and pin one trusted USB iPhone or iPad to Kestrel's local state directory."""
     list_fn = list_usb or _default_list_usb
     pair_fn = lockdown_pair or _default_lockdown_pair
     display_fn = probe_display or _default_probe_display
@@ -137,6 +138,7 @@ async def pair_device(
                 product_type=meta.get("product_type"),
                 ios_version=meta.get("ios_version"),
                 display=geometry,
+                set_default=set_default,
             )
     except BlockingIOError:
         return PairingOutcome(

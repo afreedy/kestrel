@@ -50,17 +50,22 @@ async def detect_geometry(info) -> ScreenGeometry:
 async def connection(*, expected_device=None, still=False, geometry: ScreenGeometry | None = None, on_frame=None):
     with device_lock():
         devices = await usb_devices()
-        if len(devices) != 1:
-            raise RuntimeError("Connect exactly one trusted USB device")
-        if expected_device is not None and devices[0].serial != expected_device:
-            raise RuntimeError("USB device does not match the paired iPhone")
+        if expected_device is not None:
+            matched = [d for d in devices if d.serial == expected_device]
+            if len(matched) != 1:
+                raise RuntimeError("USB device does not match the paired device")
+            target = matched[0]
+        else:
+            if len(devices) != 1:
+                raise RuntimeError("Connect exactly one trusted USB device")
+            target = devices[0]
         geom = geometry or DEFAULT_GEOMETRY
         with (nullcontext() if still else video_session(geometry=geom, on_frame=on_frame)) as video:
             current = [d.serial for d in await list_devices() if d.is_usb]
-            if current != [devices[0].serial]:
+            if current.count(target.serial) != 1:
                 raise RuntimeError("USB device changed during capture startup")
             async with UserspaceRsdTunnel(
-                serial=devices[0].serial, autopair=False, remotepairing_fallback=False
+                serial=target.serial, autopair=False, remotepairing_fallback=False
             ) as rsd:
                 async with DeviceInfoService(rsd) as info:
                     detected = await detect_geometry(info)
