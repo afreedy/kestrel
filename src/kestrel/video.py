@@ -428,7 +428,7 @@ def phone_stream_binary() -> Path | None:
 
 
 def _stream_command(source: Path, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> list[str]:
-    args = ["--max-height", str(geometry.height)]
+    args = ["--max-height", str(max(geometry.width, geometry.height))]
     precompiled = phone_stream_binary()
     if precompiled is not None:
         return [str(precompiled), *args]

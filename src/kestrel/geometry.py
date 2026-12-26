@@ -1,4 +1,4 @@
-"""Dynamic portrait display geometry for supported iPhone models.
+"""Dynamic display geometry for supported iPhone and iPad models.
 
 All spatial calculations (OCR scaling, region slices, HID coordinate mapping,
 system gestures, and control boundary checks) derive from ScreenGeometry rather
@@ -7,7 +7,7 @@ than hardcoded dimensions.
 
 from dataclasses import dataclass
 
-# Verified portrait logical dimensions (points) -> supported @pointScale values.
+# Verified iPhone portrait logical dimensions (points) -> supported @pointScale values.
 SUPPORTED_PORTRAIT_GEOMETRIES: dict[tuple[int, int], tuple[int, ...]] = {
     (375, 667): (2,),     # iPhone SE (2nd/3rd gen)
     (375, 812): (3,),     # iPhone X, XS, 11 Pro, 12 mini, 13 mini
@@ -20,36 +20,77 @@ SUPPORTED_PORTRAIT_GEOMETRIES: dict[tuple[int, int], tuple[int, ...]] = {
     (440, 956): (3,),     # iPhone 16 Pro Max, 17 Pro Max
 }
 
-MAX_SUPPORTED_WIDTH = max(w for w, _ in SUPPORTED_PORTRAIT_GEOMETRIES)
-MAX_SUPPORTED_HEIGHT = max(h for _, h in SUPPORTED_PORTRAIT_GEOMETRIES)
+# Verified iPad portrait logical dimensions (points) -> supported @pointScale values.
+SUPPORTED_IPAD_PORTRAIT_GEOMETRIES: dict[tuple[int, int], tuple[int, ...]] = {
+    (744, 1133): (2,),    # iPad mini (6th gen, A17 Pro)
+    (768, 1024): (2,),    # iPad 9.7", iPad mini 5th gen
+    (810, 1080): (2,),    # iPad 10.2" (7th-9th gen)
+    (820, 1180): (2,),    # iPad Air 10.9"/11", iPad 10th/11th gen
+    (834, 1112): (2,),    # iPad Pro 10.5", iPad Air 3rd gen
+    (834, 1194): (2,),    # iPad Pro 11" (1st-4th gen)
+    (834, 1210): (2,),    # iPad Pro 11" (M4)
+    (1024, 1366): (2,),   # iPad Pro 12.9", iPad Air 13"
+    (1032, 1376): (2,),   # iPad Pro 13" (M4)
+}
+
+SUPPORTED_DISPLAY_GEOMETRIES: dict[tuple[int, int], tuple[int, ...]] = {
+    **SUPPORTED_PORTRAIT_GEOMETRIES,
+    **SUPPORTED_IPAD_PORTRAIT_GEOMETRIES,
+    **{(h, w): scales for (w, h), scales in SUPPORTED_IPAD_PORTRAIT_GEOMETRIES.items()},
+}
+
+MAX_SUPPORTED_WIDTH = max(w for w, _ in SUPPORTED_DISPLAY_GEOMETRIES)
+MAX_SUPPORTED_HEIGHT = max(h for _, h in SUPPORTED_DISPLAY_GEOMETRIES)
+
+_VALID_ORIENTATIONS = ("rot0", "rot90", "rot180", "rot270")
+_ROT_TO_QUARTER = {name: idx for idx, name in enumerate(_VALID_ORIENTATIONS)}
+
+
+def is_ipad_geometry(width: int, height: int) -> bool:
+    """Return True when (width, height) matches a verified iPad portrait or landscape size."""
+    return (min(width, height), max(width, height)) in SUPPORTED_IPAD_PORTRAIT_GEOMETRIES
 
 
 @dataclass(frozen=True)
 class ScreenGeometry:
-    """Verified portrait screen dimensions in logical points and native scale."""
+    """Verified screen dimensions in logical points, native scale, and orientation."""
 
     width: int
     height: int
     point_scale: int = 3
+    orientation: str = "rot0"
+    hid_orientation: str = "rot0"
 
     def __post_init__(self):
         if not (isinstance(self.width, int) and isinstance(self.height, int)):
             raise ValueError("Screen dimensions must be integers")
-        if self.width <= 0 or self.height <= 0 or self.width >= self.height:
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError(f"Expected positive screen geometry, got {self.width} x {self.height}")
+        if self.width >= self.height and not is_ipad_geometry(self.width, self.height):
             raise ValueError(f"Expected portrait screen geometry, got {self.width} x {self.height}")
         if self.point_scale not in (2, 3):
             raise ValueError(f"Unsupported point scale: {self.point_scale}")
+        if self.orientation not in _VALID_ORIENTATIONS:
+            raise ValueError(f"Unsupported display orientation: {self.orientation}")
+        if self.hid_orientation not in _VALID_ORIENTATIONS:
+            raise ValueError(f"Unsupported HID orientation: {self.hid_orientation}")
+
+    @property
+    def is_ipad(self) -> bool:
+        return is_ipad_geometry(self.width, self.height)
+
+    @property
+    def is_landscape(self) -> bool:
+        return self.width > self.height
 
     @classmethod
     def from_display_info(cls, display: dict) -> "ScreenGeometry":
-        """Parse and validate CoreDevice display metadata. Refuses inactive,
-        rotated, or unverified geometries."""
+        """Parse and validate CoreDevice display metadata. Supports iPhone portrait
+        and iPad portrait/landscape geometries; refuses inactive or unverified displays."""
         if not isinstance(display, dict):
             raise RuntimeError("Missing display metadata")
         if display.get("backlightState") != "activeOn":
             raise RuntimeError("Display inactive")
-        if display.get("currentOrientation") != "rot0":
-            raise RuntimeError("Expected portrait orientation (rot0)")
         native = display.get("nativeSize")
         raw_scale = display.get("pointScale")
         if (
@@ -69,6 +110,24 @@ class ScreenGeometry:
         if native_w % scale != 0 or native_h % scale != 0:
             raise RuntimeError(f"Non-integral display scaling {native_w} x {native_h} @{scale}x")
         width, height = native_w // scale, native_h // scale
+        ori = display.get("currentOrientation")
+        if is_ipad_geometry(width, height):
+            allowed_scales = SUPPORTED_DISPLAY_GEOMETRIES.get((width, height))
+            if not allowed_scales or scale not in allowed_scales:
+                raise RuntimeError(
+                    f"Unsupported display geometry {width} x {height} @{scale}x"
+                )
+            if ori not in _VALID_ORIENTATIONS:
+                raise RuntimeError(f"Unsupported display orientation: {ori}")
+            native_ori = display.get("nativeOrientation", "rot0")
+            if native_ori not in _VALID_ORIENTATIONS:
+                native_ori = "rot0"
+            hid_ori = _VALID_ORIENTATIONS[(_ROT_TO_QUARTER[ori] + _ROT_TO_QUARTER[native_ori]) % 4]
+            if ori in ("rot90", "rot270"):
+                return cls(width=height, height=width, point_scale=scale, orientation=ori, hid_orientation=hid_ori)
+            return cls(width=width, height=height, point_scale=scale, orientation=ori, hid_orientation=hid_ori)
+        if ori != "rot0":
+            raise RuntimeError("Expected portrait orientation (rot0)")
         allowed_scales = SUPPORTED_PORTRAIT_GEOMETRIES.get((width, height))
         if not allowed_scales or scale not in allowed_scales:
             raise RuntimeError(
@@ -78,12 +137,12 @@ class ScreenGeometry:
 
     @classmethod
     def from_pixel_size(cls, pixel_w: int, pixel_h: int) -> "ScreenGeometry":
-        """Infer a verified portrait ScreenGeometry from exact logical or native pixels."""
-        if pixel_w <= 0 or pixel_h <= 0 or pixel_w >= pixel_h:
+        """Infer a verified ScreenGeometry from exact logical or native pixels."""
+        if pixel_w <= 0 or pixel_h <= 0:
             raise ValueError(f"Unsupported screen geometry {pixel_w} x {pixel_h}")
-        if (pixel_w, pixel_h) in SUPPORTED_PORTRAIT_GEOMETRIES:
-            return cls(pixel_w, pixel_h, SUPPORTED_PORTRAIT_GEOMETRIES[(pixel_w, pixel_h)][-1])
-        for (w, h), scales in SUPPORTED_PORTRAIT_GEOMETRIES.items():
+        if (pixel_w, pixel_h) in SUPPORTED_DISPLAY_GEOMETRIES:
+            return cls(pixel_w, pixel_h, SUPPORTED_DISPLAY_GEOMETRIES[(pixel_w, pixel_h)][-1])
+        for (w, h), scales in SUPPORTED_DISPLAY_GEOMETRIES.items():
             for s in scales:
                 if (w * s, h * s) == (pixel_w, pixel_h):
                     return cls(w, h, s)
@@ -95,15 +154,22 @@ class ScreenGeometry:
             width=int(data["width"]),
             height=int(data["height"]),
             point_scale=int(data.get("point_scale", 3)),
+            orientation=str(data.get("orientation", "rot0")),
+            hid_orientation=str(data.get("hid_orientation", "rot0")),
         )
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "width": self.width,
             "height": self.height,
             "point_scale": self.point_scale,
             "native_size": [self.native_width, self.native_height],
         }
+        if self.orientation != "rot0":
+            out["orientation"] = self.orientation
+        if self.hid_orientation != "rot0":
+            out["hid_orientation"] = self.hid_orientation
+        return out
 
     @property
     def size(self) -> tuple[int, int]:
@@ -135,14 +201,20 @@ class ScreenGeometry:
 
     @property
     def status_bar_height(self) -> int:
+        if self.is_ipad:
+            return 28
         return round(self.height * 56 / 956)
 
     @property
     def banner_bottom(self) -> int:
+        if self.is_ipad:
+            return min(180, round(self.height * 0.18))
         return round(self.height * 200 / 956)
 
     @property
     def search_band_bottom(self) -> int:
+        if self.is_ipad:
+            return min(160, round(self.height * 0.16))
         return round(self.height * 190 / 956)
 
     @property
@@ -151,6 +223,10 @@ class ScreenGeometry:
 
     @property
     def home_indicator_bar(self) -> tuple[int, int, int, int]:
+        if self.is_ipad:
+            span = min(315, round(self.width * 0.30))
+            left = (self.width - span) // 2
+            return (left, self.height - 12, left + span, self.height - 8)
         return (
             round(self.width * 146 / 440),
             self.height - 12,
@@ -160,6 +236,10 @@ class ScreenGeometry:
 
     @property
     def home_indicator_mask(self) -> tuple[int, int, int, int]:
+        if self.is_ipad:
+            span = min(335, round(self.width * 0.32))
+            left = (self.width - span) // 2
+            return (left, self.height - 14, left + span, self.height - 8)
         return (
             round(self.width * 140 / 440),
             self.height - 14,
@@ -198,6 +278,27 @@ class ScreenGeometry:
 
     @property
     def system_swipes(self) -> dict[str, tuple[tuple[int, int], tuple[int, int], float, float]]:
+        if self.is_ipad:
+            return {
+                "control_center": (
+                    (self.width - 30, 1),
+                    (self.width - 30, round(self.height * 0.38)),
+                    0.3,
+                    0.0,
+                ),
+                "notifications": (
+                    (self.width // 2, 1),
+                    (self.width // 2, round(self.height * 0.45)),
+                    0.3,
+                    0.0,
+                ),
+                "spotlight": (
+                    (self.width // 2, round(self.height * 0.35)),
+                    (self.width // 2, round(self.height * 0.60)),
+                    0.3,
+                    0.0,
+                ),
+            }
         return {
             "control_center": (
                 (self.width - 20, 1),
@@ -221,6 +322,8 @@ class ScreenGeometry:
 
     @property
     def back_slot(self) -> tuple[int, int, int, int]:
+        if self.is_ipad:
+            return (0, 28, min(140, round(self.width * 0.14)), 100)
         return (
             0,
             max(40, self.status_bar_height - 1),
@@ -236,17 +339,61 @@ class ScreenGeometry:
         return round(self.width * 310 / 440)
 
     def matches_aspect(self, pixel_w: int, pixel_h: int) -> bool:
-        if pixel_w <= 0 or pixel_h <= 0 or pixel_w >= pixel_h:
+        if pixel_w <= 0 or pixel_h <= 0:
+            return False
+        if (pixel_w >= pixel_h) != (self.width >= self.height):
             return False
         return abs(pixel_w * self.height / pixel_h - self.width) <= 1.5
 
     def matches_usb_frame(self, pixel_w: int, pixel_h: int) -> bool:
+        if self.width >= self.height:
+            return pixel_w == self.width and abs(pixel_h - self.height) <= 1
         return pixel_h == self.height and abs(pixel_w - self.width) <= 1
 
     def to_hid(self, x: float, y: float) -> tuple[int, int]:
         if not (0 <= x < self.width and 0 <= y < self.height):
-            raise ValueError(f"Point ({x}, {y}) outside portrait display {self.width} x {self.height}")
-        return int(x / self.width * 65535), int(y / self.height * 65535)
+            raise ValueError(f"Point ({x}, {y}) outside display {self.width} x {self.height}")
+        fx, fy = x / self.width, y / self.height
+        if self.hid_orientation == "rot90":
+            fx, fy = fy, 1.0 - fx
+        elif self.hid_orientation == "rot180":
+            fx, fy = 1.0 - fx, 1.0 - fy
+        elif self.hid_orientation == "rot270":
+            fx, fy = 1.0 - fy, fx
+        return int(fx * 65535), int(fy * 65535)
+
+    def to_panel(self, point: tuple[float, float]) -> tuple[float, float]:
+        """An upright point in the touch panel's own frame, in points. iOS hit-tests there
+        whichever way an iPad is held."""
+        x, y = point
+        if self.hid_orientation == "rot90":
+            return (y, self.width - x)
+        if self.hid_orientation == "rot180":
+            return (self.width - x, self.height - y)
+        if self.hid_orientation == "rot270":
+            return (self.height - y, x)
+        return (x, y)
+
+    def from_panel(self, point: tuple[float, float]) -> tuple[float, float]:
+        """The reverse of `to_panel`."""
+        x, y = point
+        if self.hid_orientation == "rot90":
+            return (self.width - y, x)
+        if self.hid_orientation == "rot180":
+            return (self.width - x, self.height - y)
+        if self.hid_orientation == "rot270":
+            return (y, self.height - x)
+        return (x, y)
+
+    def rect_from_panel(self, rect: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        x, y, w, h = rect
+        ax, ay = self.from_panel((x, y))
+        bx, by = self.from_panel((x + w, y + h))
+        return (min(ax, bx), min(ay, by), abs(bx - ax), abs(by - ay))
+
+    @property
+    def panel_width(self) -> int:
+        return self.height if self.hid_orientation in ("rot90", "rot270") else self.width
 
     def clamp_point(self, x: float, y: float) -> tuple[int, int]:
         return (

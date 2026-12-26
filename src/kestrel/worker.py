@@ -39,6 +39,7 @@ class Worker:
     _used_spare = False
     mode = None
     transport = None
+    device = None
     needs_screen = False
 
     def __init__(self, *, python_exe: str | None = None, on_progress=None):
@@ -71,7 +72,7 @@ class Worker:
 
     def close(self) -> None:
         p, self.proc = self.proc, None
-        self.mode = self.transport = None
+        self.mode = self.transport = self.device = None
         if p is None:
             return
         _stop_proc(p)
@@ -92,6 +93,9 @@ class Worker:
             self.needs_screen = True
             if read and self.mode:
                 args = dict(args, capture=self.mode)
+            self.close()
+        requested_device = args.get("device")
+        if self.proc is not None and requested_device is not None and requested_device != self.device:
             self.close()
         if self.needs_screen and not read:
             return {"error": "fresh_observation_required", "executed": False}
@@ -157,6 +161,7 @@ class Worker:
                 return {"error": "Session expired. Observe again."}
             self.transport = None
             self.mode = args.get("capture", "video")
+            self.device = args.get("device")
             spare, self.spare = self.spare, None
             if spare is not None and spare.poll() is None:
                 self.proc, self._used_spare = spare, True
@@ -222,7 +227,7 @@ class AsyncSessionHost:
         from .session import Session, open_phone, paired_device, safe_error
         self.close_session()
         still = cmd.get("capture") == "still"
-        serial = cmd.get("udid") or paired_device()
+        serial = cmd.get("udid") or paired_device(cmd.get("device"))
         ready_fut: Future = Future()
 
         async def _owner_task():

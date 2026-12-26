@@ -214,9 +214,10 @@ async def select_transport(serial):
     devices = await list_devices()
     usb = [d for d in devices if d.is_usb]
     if usb:
-        if len(usb) != 1 or usb[0].serial != serial:
-            raise RuntimeError("Connect exactly the paired USB device or disconnect USB for Wi-Fi")
-        return "usb"
+        matching = [d for d in usb if d.serial == serial]
+        if len(matching) == 1:
+            return "usb"
+        raise RuntimeError("Connect exactly the paired USB device or disconnect USB for Wi-Fi")
     return "wifi"
 
 
@@ -342,7 +343,7 @@ class Mirror(VncStreamServer):
         await super()._udp_recv_and_pipe(_DatagramTap(transport, self._on_datagram))
 
     def _new_transcoder(self, vps, sps, pps):
-        if _VIMAGE_SCALE is not None and getattr(self, "_rotation", 0) == 0:
+        if _VIMAGE_SCALE is not None and getattr(self, "_rotation", 0) == 0 and self.geometry.orientation == "rot0":
             try:
                 return FastHevcTranscoder(
                     vps,
