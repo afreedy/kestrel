@@ -462,6 +462,7 @@ SCHEMA = obj(
         "recipient": string("prepare_message only. Exact visible recipient, excluding mute icons and navigation chevrons."),
         "query": string("App name or ID fragment"),
         "frame": string("Latest frame token (required for raw x,y or strict; optional for live label/direction)"),
+        "device": string("Optional paired device selector (e.g. 'ipad', 'iphone', device name, or UDID). Omit for default paired device.", 128),
         "capture": string("Omit for default Mirror video on USB and Wi-Fi. Mirror blocks the camera and microphone, so use still for camera, microphone, playback or call steps. Passing a different value switches the open session in place. Still cannot type or drag.", enum=["video", "still"]),
         "close": BOOL,
         "scope": string("Routing hint only, not a screen guard. Verify the app first.", 128),
@@ -661,16 +662,16 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         return validate(bind(args), geometry=geometry)
     if args["op"] == "prepare_message":
         required = {"op", "recipient", "text", "frame", "field_box", "x", "y"}
-        if not required <= args.keys() or args.keys() - required - {"context_box"}:
+        if not required <= args.keys() or args.keys() - required - {"context_box", "device"}:
             raise ValueError("prepare_message needs frame, recipient, text, field_box and Send x,y. "
                              "Only context_box is optional. Keep the session open for review.")
-        step = simplify(args, geometry)
+        step = simplify({k: v for k, v in args.items() if k != "device"}, geometry)
         validate(step, geometry)
         if step["context_box"][3] > geometry.height // 4:
             raise ValueError("Use the recipient header in the top quarter of the screen")
         return
     if args["op"] == "select":
-        extra = set(args) - ALLOWED["select"] - {"op", "close", "capture"}
+        extra = set(args) - ALLOWED["select"] - {"op", "close", "capture", "device"}
         if extra:
             raise ValueError(f"select allows labels, guard, region, expect and budget_ms, not {sorted(extra)}")
         if "labels" not in args or "guard" not in args:
@@ -681,7 +682,7 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         validate(dict(op="batch", steps=expand_select(args)), geometry=geometry)
         return
     if args["op"] in ("wait_for", "back", "search", "read_list", "verified_tap"):
-        extra = set(args) - ALLOWED[args["op"]] - {"op", "close", "capture"}
+        extra = set(args) - ALLOWED[args["op"]] - {"op", "close", "capture", "device"}
         if extra:
             raise ValueError(f"{args['op']} allows only {sorted(ALLOWED[args['op']])}, not {sorted(extra)}")
         if "region" in args and "wait_region" in args:
@@ -692,7 +693,7 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
             # This is a request for approval. The MCP server obtains a human
             # decision next, and Session.run checks both the grant and field proof.
             step = simplify(args, geometry=geometry)
-            return validate_step({k: v for k, v in step.items() if k not in ("close", "capture")},
+            return validate_step({k: v for k, v in step.items() if k not in ("close", "capture", "device")},
                                  geometry=geometry, verified_request=True)
         return validate(simplify(args, geometry=geometry), geometry=geometry)
     if args["op"] == "routine":
@@ -706,12 +707,12 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         if name not in fields or not (fields[name] | {"guard"}) <= args.keys():
             raise ValueError("Missing routine or required arguments")
         extra = {"count", "direction"} if name in ("find_text", "read_pages") else set()
-        if set(args) - fields[name] - extra - {"routine", "op", "guard", "capture", "close"}:
+        if set(args) - fields[name] - extra - {"routine", "op", "guard", "capture", "close", "device"}:
             raise ValueError("Unsupported routine argument")
         validate(dict(op="batch", steps=expand(args)), geometry=geometry)
         return
     if args["op"] == "set_all":
-        extra = set(args) - ALLOWED["set_all"] - {"op", "close", "capture"}
+        extra = set(args) - ALLOWED["set_all"] - {"op", "close", "capture", "device"}
         if extra:
             raise ValueError(f"set_all allows only {sorted(ALLOWED['set_all'])}, not {sorted(extra)}")
         target = args.get("target")
@@ -728,7 +729,7 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
             validate_box("target.region", target["region"], geometry=geometry)
         return
     if args["op"] == "goal":
-        extra = set(args) - ALLOWED["goal"] - {"op", "close", "capture"}
+        extra = set(args) - ALLOWED["goal"] - {"op", "close", "capture", "device"}
         if extra:
             raise ValueError(f"goal allows only {sorted(ALLOWED['goal'])}, not {sorted(extra)}")
         target = args.get("target")
@@ -748,7 +749,7 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
             raise ValueError("Specify either postcondition or desired for goal, not both")
         return
     if args["op"] != "batch":
-        validate_step({k: v for k, v in args.items() if k not in ("close", "capture")}, geometry=geometry)
+        validate_step({k: v for k, v in args.items() if k not in ("close", "capture", "device")}, geometry=geometry)
         return
     if set(args) - {
         "op",
@@ -760,6 +761,7 @@ def validate(args: dict, geometry: ScreenGeometry = DEFAULT_GEOMETRY) -> None:
         "budget_ms",
         "close",
         "capture",
+        "device",
     }:
         raise ValueError("Batch accepts steps, optional frame, budget_ms and close")
     steps = args["steps"]

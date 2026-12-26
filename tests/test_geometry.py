@@ -2,7 +2,7 @@
 
 import io
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from PIL import Image
 
@@ -18,6 +18,73 @@ def make_jpeg(size, color=(240, 240, 240)):
     buf = io.BytesIO()
     Image.new("RGB", size, color).save(buf, "JPEG", quality=92)
     return buf.getvalue()
+
+
+class LandscapeAccessibility(unittest.IsolatedAsyncioTestCase):
+    """Boxes and hit tests read from an iPad14,6 held in landscape."""
+
+    geom = ScreenGeometry(width=1366, height=1024, point_scale=2, orientation="rot0", hid_orientation="rot270")
+
+    def _tree(self, app, *frames):
+        from kestrel.ax_remote import AXNode, AXTreeSnapshot
+        from kestrel.ax_archive import AXTranslationObject
+        from unittest.mock import Mock
+        nodes = [AXNode("n0", (app.pid, 0), app.pid, app.pid, None, (), 0, (0,), is_application=True,
+                        frame=(0.0, 0.0, 1366.0, 1024.0))]
+        nodes += [AXNode(f"n{i}", (app.pid, i), app.pid, app.pid, "n0", (), 1, (i,), role="button", label="Item",
+                         frame=f, translation=Mock(spec=AXTranslationObject, pid=app.pid, key=(app.pid, i)))
+                  for i, f in enumerate(frames, 1)]
+        return AXTreeSnapshot("subscribed_initial", 1, 0, 1, 1, 0.0, (app,), ((app.pid, 0),), tuple(nodes))
+
+    def test_every_turn_goes_to_the_panel_and_back(self):
+        for hid, (w, h) in {"rot0": (1024, 1366), "rot90": (1366, 1024), "rot180": (1024, 1366), "rot270": (1366, 1024)}.items():
+            g = ScreenGeometry(width=w, height=h, point_scale=2, hid_orientation=hid)
+            there = g.to_panel((100.0, 40.0))
+            self.assertEqual(g.from_panel(there), (100.0, 40.0))
+            # Hit tests and touches share the panel.
+            hx, hy = g.to_hid(100, 40)
+            pw = g.panel_width
+            ph = g.width + g.height - pw
+            self.assertAlmostEqual(there[0] / pw, hx / 65535, places=3)
+            self.assertAlmostEqual(there[1] / ph, hy / 65535, places=3)
+
+    def test_system_pages_are_turned_and_apps_are_not(self):
+        from kestrel.ax_remote import AXAppInfo, upright_tree
+        # The sharing panel's button, seen at (683, 586) on screen.
+        share = (411.5, 536.0, 52.0, 294.0)
+        tree = upright_tree(self._tree(AXAppInfo(247), share, (817.0, 1230.0, 116.0, 100.0)), self.geom)
+        self.assertEqual(tree.nodes[0].frame, (0.0, 0.0, 1366.0, 1024.0))
+        x, y, w, h = tree.nodes[1].frame
+        self.assertEqual((x + w / 2, y + h / 2, w, h), (683.0, 586.5, 294.0, 52.0))
+        app = self._tree(AXAppInfo(1057, "Settings"), (16.0, 140.0, 368.0, 82.0))
+        self.assertIs(upright_tree(app, self.geom), app)
+        # An app without a name still shows itself by reaching past the panel.
+        wide = self._tree(AXAppInfo(9), (1312.0, 32.0, 44.0, 44.0))
+        self.assertIs(upright_tree(wide, self.geom), wide)
+        phone = self._tree(AXAppInfo(247), share)
+        self.assertIs(upright_tree(phone, DEFAULT_GEOMETRY), phone)
+
+    async def test_a_landscape_tap_is_checked_where_it_lands(self):
+        from unittest.mock import AsyncMock, Mock
+        from kestrel.ax_remote import ATTR_FRAME, AXAppInfo, RemoteAXClient, upright_tree
+        client = RemoteAXClient(Mock())
+        for app, raw, panel in [(AXAppInfo(1057, "Settings"), (16.0, 140.0, 368.0, 82.0), (843.0, 200.0)),
+                                (AXAppInfo(247), (817.0, 150.0, 116.0, 100.0), (875.0, 200.0))]:
+            node = upright_tree(self._tree(app, raw), self.geom).nodes[1]
+            sent = []
+
+            async def send(code, payload, **_):
+                sent.append(payload["point"])
+                return node.translation
+
+            client._send_request = send
+            client.query_attributes = AsyncMock(return_value={ATTR_FRAME: raw})
+            with patch("kestrel.ax_remote.extract_translation_object", side_effect=lambda v: v), \
+                 patch("kestrel.ax_remote._extract_rect", side_effect=lambda v: v):
+                ok, reason, fresh = await client.revalidate_element(node, geometry=self.geom)
+            self.assertTrue(ok, reason)
+            self.assertEqual(sent, [panel])
+            self.assertEqual(fresh.frame, node.frame)
 
 
 class GeometryTests(unittest.IsolatedAsyncioTestCase):
@@ -171,6 +238,76 @@ class GeometryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsInstance(miss, targeting.Miss)
         self.assertEqual(miss.reason, "invalid_control_region")
+
+    def test_ipad_portrait_and_landscape_geometries(self):
+        ipad_displays = [
+            (1024, 1366, 2, "rot0"),   # iPad Pro 12.9" portrait
+            (1366, 1024, 2, "rot0"),   # iPad Pro 12.9" landscape (real CoreDevice nativeSize)
+            (834, 1194, 2, "rot0"),    # iPad Pro 11" portrait
+            (1194, 834, 2, "rot0"),    # iPad Pro 11" landscape
+            (820, 1180, 2, "rot0"),    # iPad Air 10.9"/11" portrait
+            (744, 1133, 2, "rot0"),    # iPad mini portrait
+            (1032, 1376, 2, "rot0"),   # iPad Pro 13" M4 portrait
+            (1376, 1032, 2, "rot0"),   # iPad Pro 13" M4 landscape
+        ]
+        for w, h, scale, ori in ipad_displays:
+            geom = ScreenGeometry.from_display_info(
+                {
+                    "backlightState": "activeOn",
+                    "currentOrientation": ori,
+                    "nativeSize": [w * scale, h * scale],
+                    "pointScale": scale,
+                }
+            )
+            self.assertTrue(geom.is_ipad)
+            self.assertEqual(geom.is_landscape, w > h)
+            self.assertEqual(geom.size, (w, h))
+            self.assertEqual(geom.status_bar_height, 28)
+            self.assertTrue(geom.matches_aspect(w * scale, h * scale))
+            self.assertFalse(geom.matches_aspect(h * scale, w * scale))
+            hx, hy = point(w - 1, h - 1, geom)
+            self.assertTrue(0 <= hx <= 65535 and 0 <= hy <= 65535)
+            # Validator accepts iPad coordinates in both portrait and landscape
+            validator.validate({"op": "tap", "x": w - 20, "y": h - 20, "frame": "f1", "device": "ipad"}, geometry=geom)
+            with self.assertRaises(ValueError):
+                validator.validate({"op": "tap", "x": w + 10, "y": 50, "frame": "f1"}, geometry=geom)
+
+        # Landscape frame on iPad Pro 12.9" shrinks cleanly via reduce(2)
+        geom_land = ScreenGeometry(1366, 1024, 2)
+        raw = bytes(2732 * 2048 * 4)
+        img = portrait_image(raw, 2732, 2048, geometry=geom_land)
+        self.assertEqual(img.size, (1366, 1024))
+        pf = PixelFrame(100, img, geometry=geom_land)
+        self.assertEqual(pf.thumb.size, geom_land.thumb_size)
+
+        # Rotated iPad orientation (rot90) swaps logical dimensions and transforms HID point
+        rot90 = ScreenGeometry.from_display_info(
+            {
+                "backlightState": "activeOn",
+                "currentOrientation": "rot90",
+                "nativeSize": [2732, 2048],
+                "pointScale": 2,
+            }
+        )
+        self.assertEqual(rot90.size, (1024, 1366))
+        self.assertEqual(rot90.orientation, "rot90")
+        self.assertEqual(rot90.hid_orientation, "rot90")
+
+        # Real iPad14,6 landscapeLeft: nativeSize=[2732, 2048], currentOrientation=rot0, nativeOrientation=rot270
+        ipad_land = ScreenGeometry.from_display_info(
+            {
+                "backlightState": "activeOn",
+                "currentOrientation": "rot0",
+                "nativeOrientation": "rot270",
+                "nativeSize": [2732.0, 2048.0],
+                "pointScale": 2,
+            }
+        )
+        self.assertEqual(ipad_land.size, (1366, 1024))
+        self.assertEqual(ipad_land.orientation, "rot0")
+        self.assertEqual(ipad_land.hid_orientation, "rot270")
+        hx, hy = point(1319, 61, ipad_land)
+        self.assertEqual((hx, hy), (int((1 - 61 / 1024) * 65535), int((1319 / 1366) * 65535)))
 
 
 if __name__ == "__main__":

@@ -85,6 +85,40 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.error, "device_busy")
 
+    async def test_multi_device_ipad_pair_keeps_default_iphone(self):
+        iphone_geom = ScreenGeometry(440, 956, 3)
+        ipad_geom = ScreenGeometry(1366, 1024, 2)
+
+        async def pair_one(udid, name, prod, geom, *, set_default=True):
+            return await pairing.pair_device(
+                udid=udid,
+                set_default=set_default,
+                list_usb=lambda: _coro([pairing.USBDeviceSummary(udid)]),
+                lockdown_pair=lambda u: _coro(
+                    {"udid": u, "name": name, "product_type": prod, "ios_version": "27.2", "developer_mode": True}
+                ),
+                probe_display=lambda _u: _coro(geom),
+            )
+
+        r1 = await pair_one("IPHONE-UDID-1", "Owner iPhone", "iPhone18,2", iphone_geom, set_default=True)
+        self.assertTrue(r1.ok)
+        r2 = await pair_one("IPAD-UDID-1", "Owner iPad", "iPad14,6", ipad_geom, set_default=False)
+        self.assertTrue(r2.ok)
+
+        # Default stays iPhone; explicit selectors resolve each device cleanly
+        self.assertEqual(state.paired_device(), "IPHONE-UDID-1")
+        self.assertEqual(state.paired_device("iphone"), "IPHONE-UDID-1")
+        self.assertEqual(state.paired_device("ipad"), "IPAD-UDID-1")
+        self.assertEqual(state.paired_device("Owner iPad"), "IPAD-UDID-1")
+        self.assertEqual(state.paired_geometry("ipad"), ipad_geom)
+        self.assertEqual(state.paired_geometry(), iphone_geom)
+
+        # Per-device app caches do not overwrite each other
+        state.write_apps("IPHONE-UDID-1", [("Clock", "com.apple.mobiletimer")])
+        state.write_apps("IPAD-UDID-1", [("Kestrel", "dev.mobiledive.test")])
+        self.assertEqual(state.read_apps("IPHONE-UDID-1"), [("Clock", "com.apple.mobiletimer")])
+        self.assertEqual(state.read_apps("IPAD-UDID-1"), [("Kestrel", "dev.mobiledive.test")])
+
 
 class DoctorTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

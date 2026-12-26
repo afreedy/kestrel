@@ -525,7 +525,7 @@ def build_snapshot(
 ) -> ScreenSnapshot:
     """Fuse native AX tree + Mirror/still Vision screen into one unified ScreenSnapshot."""
     t0 = time.monotonic()
-    if display_orientation != "rot0":
+    if display_orientation != "rot0" and not (geometry.is_ipad and display_orientation in ("rot90", "rot180", "rot270")):
         raise ValueError(f"Unsupported display transformation: {display_orientation}")
 
     obs_id = f"s{observation_seq}"

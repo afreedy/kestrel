@@ -579,6 +579,45 @@ class FastAXOptimizations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reader.read_snapshot.await_count, 1)
         self.assertEqual(reader.read_snapshot.await_args.kwargs["mode"], "dump")
 
+    async def test_still_screen_with_another_page_is_read_again(self):
+        """iPad App Store: a page opened after its tree was pushed, then nothing moved for 13 s."""
+        wm = WorldModel(DEFAULT_GEOMETRY)
+        before = _pixel_frame(_make_chat_image(), arrived_ns=time.monotonic_ns())
+        w, h = DEFAULT_GEOMETRY.size
+        page = _make_chat_image()
+        page.paste((30, 60, 160), (0, h // 3, w, h))
+        after = _pixel_frame(page, arrived_ns=time.monotonic_ns())
+        old_ns = time.monotonic_ns() - int(13_600 * 1e6)
+        tree = AXTreeSnapshot(
+            mode="subscribed_full", generation=1, input_generation=0, requested_ns=old_ns, arrived_ns=old_ns,
+            latency_ms=5.0, apps=(AXAppInfo(pid=1, bundle_id="com.apple.AppStore"),), root_keys=("1:n0",),
+            nodes=(_node("n1", "button", "Search", (20, 200, 120, 40)),),
+        )
+        reader = Mock(read_timeout_s=3.5)
+        fresh = replace(tree, arrived_ns=time.monotonic_ns())
+        reader.read_snapshot = AsyncMock(return_value=(fresh, None))
+        mgr = LiveAXManager(reader)
+        mgr._sub_client = Mock(subscription_active=True, notification_count=1)
+        mgr._world = wm
+        mgr._tree_ready.set()
+        showing = [before]
+        mgr.picture = lambda: showing[0]
+        mgr._remember_picture(tree)
+        wm.ingest_ax(tree, mode="live_subscription", rebuild_snapshot=True)
+        wm.ingest_frame(Screen(after, (), 0.0, geometry=DEFAULT_GEOMETRY, ocr_ran=False), ocr_ran=False)
+
+        # The same picture still costs nothing.
+        self.assertIsNone(mgr._cache_refusal(wm))
+        showing[0] = after
+        self.assertEqual(mgr._cache_refusal(wm), "picture_changed_since_tree")
+        got, err = await mgr.get_fresh_tree(Mock(), wm)
+        self.assertIs(got, fresh)
+        self.assertIsNone(err)
+        # The poll is remembered with its own picture.
+        self.assertFalse(mgr.picture_moved_on(wm))
+        mgr.distrust(wm)
+        self.assertTrue(mgr.disproved(fresh.arrived_ns))
+
     async def test_long_ascii_never_triggers_clipboard_paste(self):
         from kestrel.execution import plan_text_entry
         from kestrel.keyboard_hid import prefer_paste
